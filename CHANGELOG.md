@@ -5,6 +5,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 ## [Unreleased]
 
 ### Fixed
+- `Agent::set_tools` keeps only the first tool of each name and logs a warning for every duplicate it drops.
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
 
 ## [0.10.0] - 2026-11-03
