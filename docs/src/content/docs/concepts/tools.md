@@ -112,4 +112,6 @@ That also drops the default `chat-backend` feature. Add `features = ["chat-backe
 
 Tool-call *parsing* (`parse_tool_calls`, `ParsedToolCall`) and `ToolSchema` stay available either way. Only the `Tool` trait, `ToolOutput`, `ToolContext`, and `Agent::set_tools` require the feature.
 
-:::note The code snippets across these docs mirror compile-checked doctests on the matching API items, so they can't silently drift from the real signatures. Run them in the repo with `cargo test --doc`. :::
+:::note
+The code snippets across these docs mirror compile-checked doctests on the matching API items, so they can't silently drift from the real signatures. Run them in the repo with `cargo test --doc`.
+:::

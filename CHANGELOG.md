@@ -4,6 +4,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Fixed
+- Restore the four documentation callouts whose text and following sections were rendered incorrectly.
+
 ## [0.10.0] - 2026-11-03
 
 ### Added
