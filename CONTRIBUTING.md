@@ -16,6 +16,12 @@ cargo run --example mock_backend   # see the agent loop end to end
 
 If you have [`just`](https://github.com/casey/just), the common tasks are wrapped as recipes. Run `just` to list them (`just check`, `just lint`, `just test`, `just format`).
 
+## Picking an issue
+
+- We don't assign issues. Pick any open one and send a pull request, with no need to ask first.
+- Pull requests are reviewed first come, first served. A comment on an issue does not reserve it.
+- Before you start, check whether the issue already has an open pull request.
+
 ## Before you open a PR
 
 Please make sure these pass (CI runs the same checks):
