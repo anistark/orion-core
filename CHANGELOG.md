@@ -4,6 +4,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Changed
+- Errors for unknown tools now list the registered tool names, so the model can correct the call.
+
 ### Fixed
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
 

@@ -235,3 +235,57 @@ async fn max_tool_iterations_guard_trips() {
         "should stop after max_tool_iterations turns"
     );
 }
+
+struct SecondTool;
+
+#[async_trait]
+impl Tool for SecondTool {
+    fn name(&self) -> &str {
+        "検索"
+    }
+    fn label(&self) -> &str {
+        "Search"
+    }
+    fn description(&self) -> &str {
+        "Search for something"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn execute(&self, _: serde_json::Value, _: &ToolContext) -> CoreResult<ToolOutput> {
+        Ok(ToolOutput::new("nothing"))
+    }
+}
+
+type UnknownToolCase = (Vec<Box<dyn Tool>>, &'static str, &'static str);
+
+#[tokio::test]
+async fn unknown_tool_error_lists_available_tools() {
+    let cases: Vec<UnknownToolCase> = vec![
+        (
+            vec![Box::new(SecondTool), Box::new(AddTool)],
+            "adde",
+            "Tool error: unknown tool: adde. Available tools: 検索, add",
+        ),
+        (
+            vec![Box::new(AddTool)],
+            "追加",
+            "Tool error: unknown tool: 追加. Available tools: add",
+        ),
+    ];
+    for (tools, name, expected) in cases {
+        let mut agent = Agent::new(AgentConfig::default());
+        agent.set_tools(tools);
+        let reply = format!("```tool_call\n{{\"name\": \"{name}\", \"arguments\": {{}}}}\n```");
+        let backend: Arc<dyn LlmBackend> =
+            Arc::new(ScriptedBackend::new(vec![reply.as_str(), "Done."]));
+        run(&mut agent, backend, "do something").await;
+        let results: Vec<_> = agent
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::ToolResult)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(results, vec![expected]);
+    }
+}
