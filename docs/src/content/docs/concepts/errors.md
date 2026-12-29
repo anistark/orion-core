@@ -88,7 +88,9 @@ How to fix:
 - Clear or compress history: `agent.clear()`, or switch to the `Summarize` [prune strategy](../context/) so old turns fold into a summary instead of overflowing.
 - Unpin messages with `agent.set_pinned(id, false)` if pins are the cause.
 
-:::note During a run this arrives as an `AgentEvent::Error`, not a returned `Err`. When the first generation of a `prompt` fails, the agent drops the just-added user message so a retry with a smaller budget starts clean. A later turn, or a `resume`, leaves the conversation as it is. :::
+:::note
+During a run this arrives as an `AgentEvent::Error`, not a returned `Err`. When the first generation of a `prompt` fails, the agent drops the just-added user message so a retry with a smaller budget starts clean. A later turn, or a `resume`, leaves the conversation as it is.
+:::
 
 ### `CoreError::Tool`
 
@@ -104,7 +106,9 @@ How to fix:
 - Register every tool the model might call with `agent.set_tools(...)`, and give each a precise `description` so the model uses the right name and arguments.
 - Inside `execute`, map failures to a clear `CoreError::Tool(...)`: the text becomes what the model sees and reasons about.
 
-:::tip A tool error almost never surfaces as a returned `CoreError`. The agent feeds it back to the model as an *error tool result* (`is_error: true`) and continues the loop, so the model can retry, pick a different tool, or explain the failure. Look for it in the conversation and in `ToolExecEnd { result }`, not in a `Result`. :::
+:::tip
+A tool error almost never surfaces as a returned `CoreError`. The agent feeds it back to the model as an *error tool result* (`is_error: true`) and continues the loop, so the model can retry, pick a different tool, or explain the failure. Look for it in the conversation and in `ToolExecEnd { result }`, not in a `Result`.
+:::
 
 ### `CoreError::Agent`
 
