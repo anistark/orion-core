@@ -429,9 +429,8 @@ impl ChatBackend for OpenAiHttpBackend {
         let mut streamed: u32 = 0;
         let mut usage_prompt: Option<u32> = None;
         let mut usage_completion: Option<u32> = None;
-        // A read off the wire is a length of bytes, not a line: one event can arrive split
-        // across two and two can arrive in one, so the remainder waits for its newline.
-        let mut pending = String::new();
+        // A read can split a UTF-8 character. Decode only complete SSE lines.
+        let mut pending = Vec::new();
         let mut finished = false;
 
         while !finished {
@@ -446,15 +445,21 @@ impl ChatBackend for OpenAiHttpBackend {
             else {
                 break;
             };
-            pending.push_str(&String::from_utf8_lossy(&bytes));
-
-            while let Some(at) = pending.find('\n') {
-                let line: String = pending.drain(..=at).collect();
-                let Some(data) = line.trim_end().strip_prefix("data: ") else {
+            for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+                pending.extend_from_slice(part);
+                if !part.ends_with(b"\n") {
+                    continue;
+                }
+                let line = String::from_utf8_lossy(&pending);
+                let piece = line
+                    .trim_end()
+                    .strip_prefix("data: ")
+                    .map(|data| read_event(data, OpenAiEndpoint::Chat));
+                pending.clear();
+                let Some(piece) = piece else {
                     continue;
                 };
 
-                let piece = read_event(data, OpenAiEndpoint::Chat);
                 usage_prompt = piece.prompt_tokens.or(usage_prompt);
                 usage_completion = piece.completion_tokens.or(usage_completion);
 

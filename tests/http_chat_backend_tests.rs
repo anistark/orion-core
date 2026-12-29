@@ -6,7 +6,7 @@
 #![cfg(all(feature = "http-backend", feature = "chat-backend"))]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
@@ -17,6 +17,19 @@ use orion_core::{ChatBackend, InferenceParams, Message, Role};
 /// A one-shot server that answers with a streamed reply and hands back the request body it
 /// was sent, which is the half worth asserting on.
 fn stand_in(sse: String) -> (String, thread::JoinHandle<String>) {
+    serve(move |stream| {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+    })
+}
+
+fn serve(
+    reply: impl FnOnce(&mut TcpStream) + Send + 'static,
+) -> (String, thread::JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
 
@@ -27,12 +40,7 @@ fn stand_in(sse: String) -> (String, thread::JoinHandle<String>) {
             let read = stream.read(&mut buf).unwrap_or(0);
             sent = String::from_utf8_lossy(&buf[..read]).into_owned();
 
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{sse}",
-                sse.len()
-            );
-            let _ = stream.write_all(response.as_bytes());
+            reply(&mut stream);
             let _ = stream.flush();
         }
         sent
@@ -59,6 +67,40 @@ fn backend(base_url: String) -> OpenAiHttpBackend {
 fn body(sent: &str) -> serde_json::Value {
     let at = sent.find("\r\n\r\n").expect("headers end");
     serde_json::from_str(&sent[at + 4..]).expect("a JSON body")
+}
+
+#[tokio::test]
+async fn chat_preserves_a_character_split_across_chunks() {
+    let (url, server) = serve(|stream| {
+        // HTTP chunk boundaries survive even if TCP coalesces the writes.
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let sse = streamed("café ", "日本");
+        let (first, second) = sse.as_bytes().split_at(sse.find('é').unwrap() + 1);
+        for chunk in [first, second] {
+            write!(stream, "{:x}\r\n", chunk.len()).unwrap();
+            stream.write_all(chunk).unwrap();
+            stream.write_all(b"\r\n").unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+    });
+
+    let answer = backend(url)
+        .chat(
+            "",
+            &[Message::user("1", "Hello")],
+            &InferenceParams::default(),
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|_, _, _| {}),
+        )
+        .await
+        .expect("the turn");
+    server.join().unwrap();
+    assert_eq!(answer.text, "café 日本");
 }
 
 #[tokio::test]
