@@ -21,6 +21,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 - `OpenAiHttpBackend` no longer cuts off a chat reply that is still arriving when the timeout passes. `OpenAiConfig::with_timeout` now limits how long the server may stay silent, on both paths, rather than the whole reply (#32).
 - Aborting an `OpenAiHttpBackend` generation takes effect at once on both paths, also while the server is silent or has not answered yet (#33).
 - A tool call the model only drafts inside `<think>...</think>` is no longer run. An unclosed block counts as reasoning to the end of the reply, and a reply with only `</think>` counts as reasoning up to it (#24).
+- HTTP streaming now accepts Server-Sent Events `data:` lines with or without a space after the colon on both the blocking and async chat paths.
 
 ### Documented
 - Add a runnable mock-backend example of tool execution and the host approval hook.

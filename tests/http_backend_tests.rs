@@ -129,6 +129,31 @@ fn streams_tokens_and_maps_usage() {
 }
 
 #[test]
+fn accepts_sse_data_lines_without_a_space_after_the_colon() {
+    let stream = "\
+data:{\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\
+\n\
+data:{\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\
+\n\
+data:[DONE]\n\
+\n";
+    let (url, _srv) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", stream.to_string());
+    let backend = backend(url);
+
+    let result = backend
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("generate");
+
+    assert_eq!(result.text, "Hello!");
+    assert_eq!(result.tokens_generated, 2);
+}
+
+#[test]
 fn completions_endpoint_sends_raw_prompt() {
     // Completion-style stream: content arrives under `choices[0].text`.
     let stream = "\
