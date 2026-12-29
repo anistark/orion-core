@@ -278,17 +278,6 @@ impl LlmBackend for OpenAiHttpBackend {
             generation_time_ms: gen_ms,
         })
     }
-
-    fn tokenize_count(&self, text: &str) -> CoreResult<u32> {
-        // The HTTP API exposes no cheap tokenizer, so approximate (~4 chars per
-        // token) for context budgeting. Real generation counts come from the
-        // response `usage` block, not this estimate.
-        Ok((text.chars().count() as u32 / 4).max(1))
-    }
-
-    fn is_ready(&self) -> bool {
-        true
-    }
 }
 
 /// What one server-sent event carries, whichever way its bytes arrived.
