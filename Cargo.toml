@@ -75,6 +75,10 @@ criterion = "0.7"
 name = "openai_backend"
 required-features = ["http-backend"]
 
+[[example]]
+name = "tools"
+required-features = ["tools"]
+
 [[bench]]
 name = "context_bench"
 harness = false
