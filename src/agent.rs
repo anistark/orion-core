@@ -1180,7 +1180,7 @@ impl Agent {
             ..self.config.inference_params.clone()
         };
 
-        let outcome: Option<(Vec<usize>, String)> = match backend {
+        let outcome: Option<(Vec<usize>, String, GenerationResult)> = match backend {
             // Plan and summarize on a blocking thread: tokenizing and generating both block.
             Backend::Prompt(backend) => {
                 let backend = backend.clone();
@@ -1202,7 +1202,7 @@ impl Agent {
                         .generate(&prompt, &sum_params, abort, Box::new(|_, _, _| {}))
                         .ok()?;
                     let summary = gen.text.trim().to_string();
-                    (!summary.is_empty()).then_some((remove, summary))
+                    (!summary.is_empty()).then_some((remove, summary, gen))
                 })
                 .await
                 .ok()
@@ -1237,13 +1237,13 @@ impl Agent {
                         .ok()
                         .and_then(|gen| {
                             let summary = gen.text.trim().to_string();
-                            (!summary.is_empty()).then_some((remove, summary))
+                            (!summary.is_empty()).then_some((remove, summary, gen))
                         }),
                 }
             }
         };
 
-        let Some((remove, summary)) = outcome else {
+        let Some((remove, summary, gen)) = outcome else {
             return;
         };
 
@@ -1253,6 +1253,15 @@ impl Agent {
                 "Summarized {} earlier message(s) to fit the context window",
                 remove.len()
             ),
+        })
+        .ok();
+        tx.send(AgentEvent::SummarizationStats {
+            messages_summarized: remove.len(),
+            tokens_generated: gen.tokens_generated,
+            prompt_tokens: gen.prompt_tokens,
+            tokens_per_sec: gen.tokens_per_sec,
+            time_to_first_token_ms: gen.time_to_first_token_ms,
+            generation_time_ms: gen.generation_time_ms,
         })
         .ok();
     }

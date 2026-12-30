@@ -4,6 +4,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+- `AgentEvent::SummarizationStats` for successful summary folds, carrying tokens, timing, and the number of earlier messages summarized. Ordinary `GenerationStats` events are unchanged.
+
 ### Fixed
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
 

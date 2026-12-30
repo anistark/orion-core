@@ -298,6 +298,8 @@ AgentEnd        { messages: [...] }
 | `TurnEnd` | LLM call + tools done | Assistant message, tool results |
 | `MessageStart` | A user or tool-result message added (an assistant message streams as `MessageDelta` instead) | Full message |
 | `MessageDelta` | Each streamed token | `delta`, `tokens_generated`, `tokens_per_sec` |
+| `GenerationStats` | Each completed ordinary LLM generation | `tokens_generated`, `prompt_tokens`, timing |
+| `SummarizationStats` | Each successful summary fold | Same statistics, `messages_summarized` |
 | `MessageEnd` | Message complete | Full message |
 | `ToolExecStart` | Tool begins running | Tool name, args |
 | `ToolExecUpdate` | Tool streams progress | Partial output |
@@ -309,6 +311,8 @@ AgentEnd        { messages: [...] }
 | `ContextBudget` | After context prep | Tokens used/max, messages included/pruned |
 | `Warning` | Non-fatal issue | Warning text |
 | `Error` | Fatal error | Error text |
+
+For usage that includes successful summarization passes, add the token counts from `SummarizationStats` to those from `GenerationStats`. A pass that folds no messages emits no `SummarizationStats`.
 
 ### `context`: Token Budget Management
 
