@@ -80,6 +80,8 @@ consumer.await?;
 
 > For a real over-the-wire backend, enable the `http-backend` feature and use the supported [`OpenAiHttpBackend`](src/backends.rs), a streaming OpenAI-compatible `/v1/chat/completions` client that works against OpenAI, llama.cpp `llama-server`, vLLM, LM Studio, and Ollama by changing only the base URL. [`examples/openai_backend.rs`](examples/openai_backend.rs) drives it end to end. Run with `cargo run --example openai_backend --features http-backend`.
 
+> To persist and restore a conversation, run `cargo run --example save_and_resume` for a self-contained example using a mock backend.
+
 ## Modules
 
 ### `agent`: The Orchestrator
