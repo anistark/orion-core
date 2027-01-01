@@ -5,10 +5,11 @@
 #![cfg(feature = "http-backend")]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::AtomicBool;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use orion_core::backends::{OpenAiConfig, OpenAiEndpoint, OpenAiHttpBackend};
 use orion_core::{estimate_tokens, CoreError, InferenceParams, LlmBackend};
@@ -267,4 +268,157 @@ fn unreachable_endpoint_maps_to_backend_unreachable() {
         matches!(err, CoreError::BackendUnreachable(_)),
         "got {err:?}"
     );
+}
+
+const EVENT_STREAM: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+const DELTA: &[u8] = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+
+/// Like `spawn_server`, but `reply` decides what is written and when.
+fn serve(reply: impl FnOnce(&mut TcpStream) + Send + 'static) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let _ = stream.read(&mut [0u8; 4096]);
+        reply(&mut stream);
+    });
+    (format!("http://{addr}/v1"), handle)
+}
+
+/// Keep the connection open and silent until the client hangs up.
+fn stay_silent(stream: &mut TcpStream) {
+    while stream.read(&mut [0u8; 1024]).is_ok_and(|read| read > 0) {}
+}
+
+#[test]
+fn a_reply_that_keeps_arriving_outlasts_the_timeout() {
+    let timeout = Duration::from_millis(600);
+    let (url, server) = serve(|stream| {
+        stream.write_all(EVENT_STREAM).unwrap();
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(DELTA).unwrap();
+        }
+        // No `[DONE]`: closing the stream ends the reply too.
+    });
+    let config = OpenAiConfig::new(url, "test-model").with_timeout(timeout);
+
+    let started = Instant::now();
+    let result = OpenAiHttpBackend::new(config)
+        .expect("build backend")
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("the whole reply");
+
+    assert_eq!(result.text, "a".repeat(12));
+    assert_eq!(result.tokens_generated, 12);
+    assert!(started.elapsed() > timeout, "the reply was not a long one");
+    server.join().unwrap();
+}
+
+#[test]
+fn a_server_that_goes_silent_still_times_out() {
+    for head in [Vec::new(), [EVENT_STREAM, DELTA].concat()] {
+        let (url, server) = serve(move |stream| {
+            stream.write_all(&head).unwrap();
+            stay_silent(stream);
+        });
+        let config = OpenAiConfig::new(url, "test-model").with_timeout(Duration::from_millis(300));
+
+        let result = OpenAiHttpBackend::new(config)
+            .expect("build backend")
+            .generate(
+                "hi",
+                &InferenceParams::default(),
+                no_abort(),
+                Box::new(|_, _, _| {}),
+            );
+
+        assert!(
+            matches!(result, Err(CoreError::BackendUnreachable(_))),
+            "got {result:?}"
+        );
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn an_abort_does_not_wait_for_a_silent_server() {
+    for (silent, head) in [
+        ("before the response", Vec::new()),
+        ("after a chunk", [EVENT_STREAM, DELTA].concat()),
+    ] {
+        // Not joined: the reader keeps the connection until its own wait times out.
+        let (url, _server) = serve(move |stream| {
+            stream.write_all(&head).unwrap();
+            stay_silent(stream);
+        });
+        let config = OpenAiConfig::new(url, "test-model").with_timeout(Duration::from_secs(5));
+        let abort = no_abort();
+        let flag = abort.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let result = OpenAiHttpBackend::new(config)
+            .expect("build backend")
+            .generate(
+                "hi",
+                &InferenceParams::default(),
+                abort,
+                Box::new(|_, _, _| {}),
+            );
+
+        assert!(
+            matches!(result, Err(CoreError::Aborted)),
+            "silent {silent}: got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "silent {silent}: the abort took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[test]
+fn an_abort_hangs_up_on_a_server_that_only_sends_comments() {
+    let (url, server) = serve(|stream| {
+        stream.write_all(EVENT_STREAM).unwrap();
+        let started = Instant::now();
+        while stream.write_all(b": ping\n\n").is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the client still listens"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let config = OpenAiConfig::new(url, "test-model");
+    let abort = no_abort();
+    let flag = abort.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        flag.store(true, Ordering::Relaxed);
+    });
+
+    let result = OpenAiHttpBackend::new(config)
+        .expect("build backend")
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            abort,
+            Box::new(|_, _, _| {}),
+        );
+
+    assert!(matches!(result, Err(CoreError::Aborted)), "got {result:?}");
+    server.join().expect("the connection was closed");
 }
