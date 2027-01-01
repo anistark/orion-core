@@ -158,6 +158,24 @@ async fn runs_tool_then_returns_final_answer() {
 }
 
 #[tokio::test]
+async fn a_call_drafted_while_thinking_does_not_run() {
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![Box::new(AddTool)]);
+
+    let reply = "<think>\n```tool_call\n{\"name\": \"add\", \"arguments\": {\"a\": 2, \"b\": 3}}\n```\n</think>\nhi";
+    let backend: Arc<dyn LlmBackend> = Arc::new(ScriptedBackend::new(vec![reply, "again"]));
+
+    let events = run(&mut agent, backend, "What is 2 + 3?").await;
+
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolExecStart { .. })));
+    let last = agent.messages().last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.content, reply);
+}
+
+#[tokio::test]
 async fn no_tools_registered_skips_parsing() {
     // With no tools, even a tool_call-looking reply is treated as the answer.
     let mut agent = Agent::new(AgentConfig::default());
