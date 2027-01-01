@@ -317,3 +317,129 @@ async fn async_hook_that_awaits_is_driven_to_completion() {
         "approved tool ran after awaiting"
     );
 }
+
+/// A tool that stops the run it is called from.
+struct StoppingTool;
+
+#[async_trait]
+impl Tool for StoppingTool {
+    fn name(&self) -> &str {
+        "stop"
+    }
+    fn label(&self) -> &str {
+        "Stop"
+    }
+    fn description(&self) -> &str {
+        "Stops the run"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {} })
+    }
+    async fn execute(&self, _args: serde_json::Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        ctx.abort_flag().store(true, Ordering::SeqCst);
+        Ok(ToolOutput::new("stopped"))
+    }
+}
+
+/// Approves everything, counting how often it is asked, and can stop the run while asked.
+struct AskedHook {
+    asked: Arc<AtomicUsize>,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+#[async_trait]
+impl ApprovalHook for AskedHook {
+    async fn review(&self, _call: &ToolCall) -> ApprovalDecision {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::SeqCst);
+        }
+        ApprovalDecision::Approve
+    }
+}
+
+#[tokio::test]
+async fn a_stop_skips_the_calls_that_have_not_started() {
+    let (runs, asked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![
+        Box::new(StoppingTool),
+        Box::new(CountingTool {
+            name: "act".into(),
+            runs: runs.clone(),
+        }),
+    ]);
+    agent.set_approval_hook(Arc::new(AskedHook {
+        asked: asked.clone(),
+        stop: None,
+    }));
+    let calls = [call_block("stop"), call_block("act"), call_block("act")].join("\n");
+    let backend: Arc<dyn LlmBackend> =
+        Arc::new(ScriptedBackend::new(vec![&calls, "done", "unexpected"]));
+
+    let events = run(&mut agent, backend.clone(), "go").await;
+
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "no call after the stop runs"
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "nor is anybody asked");
+    let results: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter_map(|m| m.tool_result.as_ref())
+        .collect();
+    let calls = &agent.messages()[1].tool_calls;
+    assert_eq!(calls.len(), 3);
+    assert!(
+        calls
+            .iter()
+            .map(|c| &c.id)
+            .eq(results.iter().map(|r| &r.tool_call_id)),
+        "every call has its result"
+    );
+    assert!(!results[0].is_error);
+    for skipped in &results[1..] {
+        assert!(skipped.is_error && skipped.content.starts_with("Not run"));
+    }
+    let started = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ToolExecStart { .. }))
+        .count();
+    assert_eq!(started, 1);
+
+    // The conversation goes on, with nothing left to settle.
+    let events = run(&mut agent, backend, "and now?").await;
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Warning { .. })));
+    assert_eq!(agent.messages().last().unwrap().content, "done");
+}
+
+#[tokio::test]
+async fn a_stop_while_the_hook_is_asked_skips_the_call() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![Box::new(CountingTool {
+        name: "act".into(),
+        runs: runs.clone(),
+    })]);
+    agent.set_approval_hook(Arc::new(AskedHook {
+        asked: Arc::new(AtomicUsize::new(0)),
+        stop: Some(agent.abort_flag()),
+    }));
+    let backend: Arc<dyn LlmBackend> =
+        Arc::new(ScriptedBackend::new(vec![&call_block("act"), "unexpected"]));
+
+    run(&mut agent, backend, "go").await;
+
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "the approved call never runs"
+    );
+    let last = agent.messages().last().unwrap();
+    let result = last.tool_result.as_ref().expect("the call has a result");
+    assert!(result.is_error && result.content.starts_with("Not run"));
+}

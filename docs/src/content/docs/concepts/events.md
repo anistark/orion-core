@@ -55,7 +55,7 @@ TurnEnd         { message, tool_results: [] }
 AgentEnd        { messages: [...] }
 ```
 
-If an [approval hook](../tools/#gating-tool-calls) denies a call, `ToolDenied` takes the place of the `ToolExecStart` / `ToolExecUpdate` / `ToolExecEnd` trio. The tool never runs, but a tool-result message (marked `is_error`) is still appended so the model sees the refusal and the loop continues.
+If an [approval hook](../tools/#gating-tool-calls) denies a call, `ToolDenied` takes the place of the `ToolExecStart` / `ToolExecUpdate` / `ToolExecEnd` trio. The tool never runs, but a tool-result message (marked `is_error`) is still appended so the model sees the refusal and the loop continues. A call skipped because the run was stopped has only its tool-result message, also marked `is_error`.
 
 Pending results, the inbox and child agents add three more events: `ToolResolved`, `Paused` and `Nested`. [Long-running work](../long-running/#event-sequences) shows where they fall in a run.
 
