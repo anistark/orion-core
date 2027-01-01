@@ -366,6 +366,8 @@ Every template also implements the per-message and per-system formatting hooks t
 
 ### `tools`: Give the Model Abilities
 
+Run `cargo run --example tools` to see a no-network tool and approval hook in action.
+
 `Agent::prompt` drives the full cycle automatically: it injects your tool schemas into the system prompt, parses the model's tool calls out of its reply, runs the matching tool, appends the result to the conversation, and loops back to the model until it returns a tool-free answer (bounded by `AgentConfig::max_tool_iterations`, default 8). Each step emits `ToolExecStart` / `ToolExecUpdate` / `ToolExecEnd` events.
 
 **Tool-call convention.** Templates advertise (and [`parse_tool_calls`] reads) a fenced JSON block:

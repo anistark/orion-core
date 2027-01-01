@@ -15,6 +15,14 @@ cargo run --example mock_backend
 
 Start here to understand the shape of an [`LlmBackend`](../../concepts/backend/) implementation and how [events](../../concepts/events/) flow.
 
+## `tools`
+
+Exercise the automatic tool loop and a host approval hook. The scripted backend asks to uppercase two strings: one is approved and executed, while the other returns a denial that the model can react to. The example prints the execution, result and denial events, and the final assistant reply. It runs without a model or network.
+
+```sh
+cargo run --example tools
+```
+
 ## `openai_backend`
 
 A thin demo that drives the supported [`OpenAiHttpBackend`](../../concepts/backend/#ready-made-the-openai-compatible-http-backend) against a streaming OpenAI-compatible endpoint. The same code works against:

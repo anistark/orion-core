@@ -25,6 +25,7 @@ Orion (full name: **Orion Agent Harness**) is a backend-agnostic agent harness f
 │   ├── template.rs             # ChatTemplate trait, per-family templates, detect_template
 │   └── tools.rs                # Tool trait, ToolContext, ToolSchema, ToolOutput, parse_tool_calls
 ├── examples/
+│   ├── tools.rs                # Tool execution and host approval hook
 │   ├── mock_backend.rs         # Runnable in-process backend (quick start)
 │   ├── openai_backend.rs       # Streaming OpenAI-compatible backend (http-backend feature)
 │   └── save_and_resume.rs      # Persist and resume a conversation

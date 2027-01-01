@@ -12,6 +12,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
 - The async HTTP chat backend preserves UTF-8 characters split across reads in a streamed reply (#14).
 
+### Documented
+- Add a runnable mock-backend example of tool execution and the host approval hook.
+
 ## [0.10.0] - 2026-11-03
 
 ### Added
