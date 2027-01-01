@@ -7,12 +7,13 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use orion_core::backends::{OpenAiConfig, OpenAiHttpBackend};
-use orion_core::{ChatBackend, InferenceParams, Message, Role};
+use orion_core::{ChatBackend, CoreError, InferenceParams, Message, Role};
 
 /// A one-shot server that answers with a streamed reply and hands back the request body it
 /// was sent, which is the half worth asserting on.
@@ -209,4 +210,124 @@ async fn a_tool_result_is_carried_as_an_observation_rather_than_a_tool_role() {
     assert_eq!(last["role"], "user");
     assert!(last["content"].as_str().unwrap().contains("[Tool result]"));
     assert!(last["content"].as_str().unwrap().contains("42"));
+}
+
+const EVENT_STREAM: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+fn delta(text: &str) -> String {
+    format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}]}}\n\n")
+}
+
+/// Keep the connection open and silent until the client hangs up.
+///
+/// The client hangs up on a runtime thread, so a test that joins the server needs a second one.
+fn stay_silent(stream: &mut TcpStream) {
+    while stream.read(&mut [0u8; 1024]).is_ok_and(|read| read > 0) {}
+}
+
+#[tokio::test]
+async fn a_reply_that_keeps_arriving_outlasts_the_timeout() {
+    let timeout = Duration::from_millis(600);
+    let (url, server) = serve(|stream| {
+        stream.write_all(EVENT_STREAM).unwrap();
+        for _ in 0..12 {
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(delta("a").as_bytes()).unwrap();
+        }
+        stream.write_all(b"data: [DONE]\n\n").unwrap();
+    });
+    let config = OpenAiConfig::new(url, "test-model").with_timeout(timeout);
+
+    let started = Instant::now();
+    let answer = OpenAiHttpBackend::new(config)
+        .expect("build backend")
+        .chat(
+            "",
+            &[Message::user("1", "Hello")],
+            &InferenceParams::default(),
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|_, _, _| {}),
+        )
+        .await;
+
+    assert_eq!(answer.expect("the whole reply").text, "a".repeat(12));
+    assert!(started.elapsed() > timeout, "the reply was not a long one");
+    server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_goes_silent_still_times_out() {
+    for head in [Vec::new(), [EVENT_STREAM, delta("a").as_bytes()].concat()] {
+        let (url, server) = serve(move |stream| {
+            stream.write_all(&head).unwrap();
+            stay_silent(stream);
+        });
+        let config = OpenAiConfig::new(url, "test-model").with_timeout(Duration::from_millis(300));
+
+        let answer = OpenAiHttpBackend::new(config)
+            .expect("build backend")
+            .chat(
+                "",
+                &[Message::user("1", "Hello")],
+                &InferenceParams::default(),
+                Arc::new(AtomicBool::new(false)),
+                Box::new(|_, _, _| {}),
+            )
+            .await;
+
+        assert!(
+            matches!(answer, Err(CoreError::BackendUnreachable(_))),
+            "got {answer:?}"
+        );
+        server.join().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abort_does_not_wait_for_a_silent_server() {
+    let error_head = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\n\r\n";
+    for (silent, head) in [
+        ("before the response", Vec::new()),
+        (
+            "after a chunk",
+            [EVENT_STREAM, delta("a").as_bytes()].concat(),
+        ),
+        ("inside an error", error_head.to_vec()),
+    ] {
+        let (url, server) = serve(move |stream| {
+            stream.write_all(&head).unwrap();
+            stay_silent(stream);
+        });
+        let config = OpenAiConfig::new(url, "test-model").with_timeout(Duration::from_secs(5));
+        let abort = Arc::new(AtomicBool::new(false));
+        let flag = abort.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            flag.store(true, Ordering::Relaxed);
+        });
+
+        let started = Instant::now();
+        let answer = OpenAiHttpBackend::new(config)
+            .expect("build backend")
+            .chat(
+                "",
+                &[Message::user("1", "Hello")],
+                &InferenceParams::default(),
+                abort,
+                Box::new(|_, _, _| {}),
+            )
+            .await;
+
+        assert!(
+            matches!(answer, Err(CoreError::Aborted)),
+            "silent {silent}: got {answer:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "silent {silent}: the abort took {:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
+    }
 }

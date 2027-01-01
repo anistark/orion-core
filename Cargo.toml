@@ -33,7 +33,7 @@ chat-backend = ["dep:async-trait"]
 # A supported, streaming OpenAI-compatible HTTP backend
 # (`backends::OpenAiHttpBackend`). Pulls in a blocking HTTP client; off by
 # default so the core crate stays dependency-light.
-http-backend = ["dep:reqwest", "reqwest/blocking"]
+http-backend = ["dep:reqwest", "reqwest/blocking", "tokio/time"]
 # Agent Skills (`skills::Skill`, `SkillSet`): load `SKILL.md` folders and, with
 # `tools`, offer them to the model through a `load_skill` tool. Adds a YAML
 # parser for the frontmatter, and `async-trait` for `SkillStorage`.
