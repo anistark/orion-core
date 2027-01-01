@@ -4,6 +4,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+- `Agent::set_retry_policy` and `RetryPolicy`: ask a backend that fails with `BackendUnreachable` again, after a wait that grows, as long as the reply has streamed no text. Each retry is reported as a `Warning`, and an abort ends the wait. Without a policy nothing changes (#37).
+
 ### Documented
 - Add a runnable example that saves a conversation and resumes an unanswered user message.
 

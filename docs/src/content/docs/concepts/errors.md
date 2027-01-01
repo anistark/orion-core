@@ -66,6 +66,7 @@ How to fix:
 
 - Verify the server is running and reachable at `base_url`. Check the port, scheme (`http` vs `https`), firewall, and any proxy.
 - Raise `OpenAiConfig::with_timeout(...)` if a slow server is timing out. It limits how long the server may stay silent, not the length of the whole reply.
+- Let the agent ask again with [`Agent::set_retry_policy`](../agent/#retrying-an-unreachable-backend).
 - Safe to retry or fail over to another endpoint: no response was received. Note that a mid-stream drop may mean the model already generated (and possibly billed) some tokens, even though you got nothing usable back.
 
 See the [HTTP backend](../backend/#distinguishing-failures) for how this split drives retry/failover policy.
