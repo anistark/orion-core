@@ -279,7 +279,7 @@ impl LlmBackend for OpenAiHttpBackend {
 }
 
 /// Send `request` and hand over what the reply holds: an empty [`Piece`] once the response
-/// has started, then one per event, the last of them `done`.
+/// has started, then one per line, the last of them `done`.
 ///
 /// Returns early when nobody is listening any more, which is how an abort ends it.
 fn read_reply(
@@ -312,13 +312,12 @@ fn read_reply(
     for line in BufReader::new(resp).lines() {
         let line =
             line.map_err(|e| CoreError::BackendUnreachable(format!("stream read failed: {e}")))?;
-        let Some(data) = line.strip_prefix("data: ") else {
-            continue;
-        };
-
         // The same envelope the async path reads, so the two cannot drift on what a
-        // usage block or a `[DONE]` means.
-        let piece = read_event(data, endpoint);
+        // usage block or a `[DONE]` means. Any other line, such as a comment, is handed over
+        // empty: that is how this thread finds out that nobody is listening.
+        let piece = line
+            .strip_prefix("data: ")
+            .map_or_else(Piece::default, |data| read_event(data, endpoint));
         let done = piece.done;
         if events.send(Ok(piece)).is_err() || done {
             return Ok(());

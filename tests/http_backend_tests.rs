@@ -388,3 +388,37 @@ fn an_abort_does_not_wait_for_a_silent_server() {
         );
     }
 }
+
+#[test]
+fn an_abort_hangs_up_on_a_server_that_only_sends_comments() {
+    let (url, server) = serve(|stream| {
+        stream.write_all(EVENT_STREAM).unwrap();
+        let started = Instant::now();
+        while stream.write_all(b": ping\n\n").is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the client still listens"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let config = OpenAiConfig::new(url, "test-model");
+    let abort = no_abort();
+    let flag = abort.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        flag.store(true, Ordering::Relaxed);
+    });
+
+    let result = OpenAiHttpBackend::new(config)
+        .expect("build backend")
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            abort,
+            Box::new(|_, _, _| {}),
+        );
+
+    assert!(matches!(result, Err(CoreError::Aborted)), "got {result:?}");
+    server.join().expect("the connection was closed");
+}
