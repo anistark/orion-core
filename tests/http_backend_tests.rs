@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 use orion_core::backends::{OpenAiConfig, OpenAiEndpoint, OpenAiHttpBackend};
-use orion_core::{CoreError, InferenceParams, LlmBackend};
+use orion_core::{estimate_tokens, CoreError, InferenceParams, LlmBackend};
 
 /// Spin up a one-shot HTTP server that replies with `status_line` and `body`,
 /// then closes. Returns the base URL (`http://127.0.0.1:PORT/v1`) and a handle
@@ -54,6 +54,27 @@ fn backend(base_url: String) -> OpenAiHttpBackend {
 fn backend_with(base_url: String, endpoint: OpenAiEndpoint) -> OpenAiHttpBackend {
     OpenAiHttpBackend::new(OpenAiConfig::new(base_url, "test-model").with_endpoint(endpoint))
         .expect("build backend")
+}
+
+#[test]
+fn prompt_backend_uses_the_shared_token_estimate_and_is_ready() {
+    // No server or credentials are needed for these local trait methods.
+    let backend = backend("http://127.0.0.1:1/v1".to_string());
+    for (text, expected) in [
+        ("", 1),
+        ("a", 1),
+        ("1234567", 1),
+        ("12345678", 2),
+        ("123456789012", 3),
+        ("é日本🙂abcd", 2),
+    ] {
+        assert_eq!(estimate_tokens(text), expected);
+        assert_eq!(
+            LlmBackend::tokenize_count(&backend, text).unwrap(),
+            expected
+        );
+    }
+    assert!(LlmBackend::is_ready(&backend));
 }
 
 fn no_abort() -> Arc<AtomicBool> {
