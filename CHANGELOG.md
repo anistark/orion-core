@@ -12,6 +12,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ### Changed
 - Stopping a run skips the tool calls of the round that have not started, instead of running them all. Each gets an error result saying it was not run, and the approval hook is not asked about it (#28).
+- Errors for unknown tools now list the registered tool names, so the model can correct the call.
 
 ### Fixed
 - `Agent::set_tools` keeps only the first tool of each name and logs a warning for every duplicate it drops.

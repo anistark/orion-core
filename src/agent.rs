@@ -1251,7 +1251,16 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<ToolOutput> {
         let Some(tool) = self.tools.iter().find(|t| t.name() == call.name) else {
-            return Err(CoreError::Tool(format!("unknown tool: {}", call.name)));
+            let available = self
+                .tools
+                .iter()
+                .map(|t| t.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CoreError::Tool(format!(
+                "unknown tool: {}. Available tools: {}",
+                call.name, available
+            )));
         };
 
         let ctx = ToolContext::new(&call.id, &call.name, self.abort.clone(), tx.clone());
