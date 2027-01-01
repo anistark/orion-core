@@ -7,6 +7,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 ### Documented
 - Add a runnable example that saves a conversation and resumes an unanswered user message.
 
+### Changed
+- Stopping a run skips the tool calls of the round that have not started, instead of running them all. Each gets an error result saying it was not run, and the approval hook is not asked about it (#28).
+
 ### Fixed
 - `Agent::set_tools` keeps only the first tool of each name and logs a warning for every duplicate it drops.
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.

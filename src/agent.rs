@@ -35,6 +35,10 @@ const SUMMARY_SYSTEM: &str = "You summarize conversations faithfully and concise
 const INTERRUPTED: &str = "The run stopped before this call finished, so it has no result. \
      It may or may not have taken effect.";
 
+/// The result recorded for a call that had not started when the run was stopped.
+#[cfg(feature = "tools")]
+const SKIPPED: &str = "Not run: the run was stopped before this call started.";
+
 /// Agent configuration.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -341,8 +345,9 @@ impl Agent {
     /// Request cancellation of an in-flight run.
     ///
     /// The backend stops generating, tools see it through `ToolContext::is_aborted`,
-    /// and a child agent started with `ToolContext::run_child` stops too. A tool round that has started runs its remaining calls before the loop
-    /// stops.
+    /// and a child agent started with `ToolContext::run_child` stops too. Tool calls
+    /// that have not started are skipped: each gets an error result saying it was not
+    /// run, and the approval hook is not asked about it.
     pub fn abort(&self) {
         log::debug!("Agent abort requested");
         self.abort.store(true, Ordering::Relaxed);
@@ -858,14 +863,19 @@ impl Agent {
         for call in tool_calls {
             // Consult the approval hook (if installed) before touching the tool.
             // A denial is turned into an error result the model can see and
-            // react to; it never aborts the loop.
-            let decision = match &self.approval_hook {
-                Some(hook) => hook.review(call).await,
-                None => ApprovalDecision::Approve,
+            // react to; it never aborts the loop. Once the run is stopped, nobody
+            // is asked any more.
+            let decision = if self.abort.load(Ordering::Relaxed) {
+                None
+            } else {
+                Some(match &self.approval_hook {
+                    Some(hook) => hook.review(call).await,
+                    None => ApprovalDecision::Approve,
+                })
             };
 
             let result = match decision {
-                ApprovalDecision::Deny { reason } => {
+                Some(ApprovalDecision::Deny { reason }) => {
                     log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
                     tx.send(AgentEvent::ToolDenied {
                         tool_call_id: call.id.clone(),
@@ -881,7 +891,8 @@ impl Agent {
                         pending: false,
                     }
                 }
-                ApprovalDecision::Approve => {
+                // The run can also be stopped while the hook is asked.
+                Some(ApprovalDecision::Approve) if !self.abort.load(Ordering::Relaxed) => {
                     tx.send(AgentEvent::ToolExecStart {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -911,6 +922,16 @@ impl Agent {
                     })
                     .ok();
                     result
+                }
+                _ => {
+                    log::info!("Agent::prompt: tool '{}' skipped: run stopped", call.name);
+                    ToolResult {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: SKIPPED.into(),
+                        is_error: true,
+                        pending: false,
+                    }
                 }
             };
 

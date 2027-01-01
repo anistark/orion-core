@@ -10,7 +10,7 @@ description: Define tools the model can call, and let the agent run the loop.
 Each tool has a name, label, description, a JSON Schema for its parameters, and an async `execute` function. `execute` is handed a `ToolContext` for the call:
 
 - `ctx.call_id()` and `ctx.tool_name()`: which call this is.
-- `ctx.is_aborted()` and `ctx.abort_flag()`: the run's stop flag. Stopping a run does not skip the rest of a tool round, so a long tool should check it and return early.
+- `ctx.is_aborted()` and `ctx.abort_flag()`: the run's stop flag. Stopping a run skips the calls that have not started, but it does not interrupt a running one, so a long tool should check the flag and return early.
 - `ctx.update(partial)`: stream progress as a `ToolExecUpdate` event.
 - `ctx.forward(event)`: pass an event from work the tool runs into the run, wrapped as `Nested` under this call.
 - `ctx.run_child(&mut agent, task, backend)`: run another agent and answer with its reply. See [Long-running work](../long-running/#child-agents).
