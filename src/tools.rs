@@ -172,6 +172,127 @@ fn call_from_value(value: &serde_json::Value) -> Option<ParsedToolCall> {
     Some(ParsedToolCall { name, arguments })
 }
 
+/// Check a call's arguments against its tool's JSON Schema and say which field is wrong.
+///
+/// Only `type`, `required`, `properties` and `items` are read. The rest of a schema is left
+/// to the tool, so a valid call is never refused.
+#[cfg(feature = "tools")]
+pub(crate) fn check_arguments(
+    schema: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Result<(), String> {
+    if arguments.is_null() {
+        // Some models write `null` when there is nothing to pass.
+        return check_value(schema, &serde_json::json!({}), "");
+    }
+    check_value(schema, arguments, "")
+}
+
+/// Check the value at `path`, which is empty for the arguments themselves.
+#[cfg(feature = "tools")]
+fn check_value(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    use serde_json::Value;
+
+    // Up to draft 7, `$ref` overrules every keyword beside it.
+    if schema.get("$ref").is_some() {
+        return Ok(());
+    }
+
+    let types: Vec<&str> = match schema.get("type") {
+        Some(Value::String(name)) => vec![name.as_str()],
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|n| n.as_str().unwrap_or_default())
+            .collect(),
+        _ => Vec::new(),
+    };
+    // OpenAPI writes a type that allows null as `nullable: true`.
+    let null_allowed = value.is_null() && schema.get("nullable") == Some(&Value::Bool(true));
+    if !types.is_empty() && !null_allowed && !types.iter().any(|t| is_of_type(value, t)) {
+        let field = match path {
+            "" => "the arguments".to_string(),
+            path => format!("`{path}`"),
+        };
+        return Err(format!(
+            "{field} must be of type {}, not {}",
+            types.join(" or "),
+            type_name(value)
+        ));
+    }
+
+    match value {
+        Value::Object(fields) => {
+            let required: Vec<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let path_of = |name: &str| match path {
+                "" => name.to_string(),
+                path => format!("{path}.{name}"),
+            };
+
+            let missing: Vec<String> = required
+                .iter()
+                .filter(|name| !fields.contains_key(**name))
+                .map(|name| format!("`{}`", path_of(name)))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!("missing required {}", missing.join(", ")));
+            }
+
+            for (name, value) in fields {
+                let Some(schema) = schema.get("properties").and_then(|p| p.get(name)) else {
+                    continue;
+                };
+                // Models also write `null` for an optional field they leave out.
+                if value.is_null() && !required.contains(&name.as_str()) {
+                    continue;
+                }
+                check_value(schema, value, &path_of(name))?;
+            }
+        }
+        // After `prefixItems`, `items` is only about the values that follow.
+        Value::Array(values) if schema.get("prefixItems").is_none() => {
+            if let Some(schema) = schema.get("items") {
+                for (i, value) in values.iter().enumerate() {
+                    check_value(schema, value, &format!("{path}[{i}]"))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether `value` is of the JSON Schema type `name`. A name that is not known fits.
+#[cfg(feature = "tools")]
+fn is_of_type(value: &serde_json::Value, name: &str) -> bool {
+    match name {
+        "object" | "array" | "string" | "number" | "boolean" | "null" => type_name(value) == name,
+        "integer" => {
+            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|n| n.fract() == 0.0)
+        }
+        _ => true,
+    }
+}
+
+#[cfg(feature = "tools")]
+fn type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 /// A fenced code block: its info-string tag (normalized, may be empty) and body.
 struct FencedBlock<'a> {
     tag: String,
@@ -575,6 +696,10 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
 
     /// JSON Schema for the tool's parameters.
+    ///
+    /// The agent checks each call against its `type`, `required`, `properties` and `items`
+    /// first. A call that does not fit gets an error result naming the field, without the
+    /// approval hook being asked or [`execute`](Self::execute) being run.
     fn parameters_schema(&self) -> serde_json::Value;
 
     /// Execute the tool with the given arguments.

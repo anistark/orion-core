@@ -100,6 +100,7 @@ During a run this arrives as an `AgentEvent::Error`, not a returned `Err`. When 
 Occurs when:
 
 - The model calls a tool name that has no match: `"unknown tool: <name>. Available tools: <registered names>"`. Names are listed in registration order.
+- A call's arguments do not fit the tool's schema: ``"invalid arguments for <name>: missing required `<field>`"``. See [Checked arguments](../tools/#checked-arguments).
 - A tool's own `execute` returned `Err(CoreError::Tool(...))`.
 
 How to fix:
