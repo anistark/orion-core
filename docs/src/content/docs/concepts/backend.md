@@ -134,6 +134,6 @@ Tokens stream through `on_token` as they arrive, and the returned `GenerationRes
 
 ### Distinguishing failures
 
-Transport failures (a refused connection, DNS failure, timeout, or a dropped connection mid-stream) surface as [`CoreError::BackendUnreachable`](../errors/): no response arrived, so the request may be safe to retry or fail over. An endpoint that answers with an error status surfaces as `CoreError::Backend` instead. Your host decides the retry/failover policy. The backend just reports which happened.
+Transport failures (a refused connection, DNS failure, timeout, or a dropped connection mid-stream) surface as [`CoreError::BackendUnreachable`](../errors/): no response arrived, so the request may be safe to retry or fail over. An endpoint that answers with an error status surfaces as `CoreError::Backend` instead. Your host decides the retry/failover policy, and [`Agent::set_retry_policy`](../agent/#retrying-an-unreachable-backend) retries the unreachable case for it. The backend just reports which happened.
 
 The [`openai_backend` example](../../reference/examples/) drives this backend end to end and is the best reference for wiring it up.

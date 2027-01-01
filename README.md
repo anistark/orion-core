@@ -211,7 +211,7 @@ let backend: Arc<dyn LlmBackend> = Arc::new(OpenAiHttpBackend::new(config).unwra
 // agent.prompt("Hello", backend, tx).await?;
 ```
 
-Tokens stream through `on_token` as they arrive. The `GenerationResult` carries the real token counts from the response's `usage` block. Transport failures surface as `CoreError::BackendUnreachable` (no response: safe to retry or fail over), while an endpoint that answers with an error status surfaces as `CoreError::Backend`. It pulls in a blocking HTTP client, so it's off by default.
+Tokens stream through `on_token` as they arrive. The `GenerationResult` carries the real token counts from the response's `usage` block. Transport failures surface as `CoreError::BackendUnreachable` (no response: safe to retry or fail over), while an endpoint that answers with an error status surfaces as `CoreError::Backend`. `agent.set_retry_policy(RetryPolicy::new(3))` lets the agent retry the first kind. The backend pulls in a blocking HTTP client, so it's off by default.
 
 `OpenAiHttpBackend` implements both traits, and which one you hand the agent decides what goes over the wire:
 
