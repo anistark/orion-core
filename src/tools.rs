@@ -49,7 +49,8 @@ pub struct ParsedToolCall {
 /// everything between `<think>` and `</think>`, to the end of the message when
 /// the block is never closed, and from its start when only `</think>` is there
 /// (some chat templates put the opening tag in the prompt). The tags mean
-/// nothing inside a fenced block, where they can be part of an argument.
+/// nothing inside a fenced block or a bare JSON call, where they can be part of
+/// an argument.
 ///
 /// Arbitrary mid-prose substrings are never scanned, so ordinary replies that
 /// merely mention JSON don't produce false positives. Entries without a string
@@ -101,7 +102,7 @@ fn without_reasoning(text: &str) -> String {
     let mut answer = String::new();
     let mut reasoned = false;
     let mut copied = 0;
-    let mut search = 0;
+    let mut search = after_bare_json(text, 0);
 
     while let Some(rel) = text[search..].find(['`', '<']) {
         let at = search + rel;
@@ -111,14 +112,14 @@ fn without_reasoning(text: &str) -> String {
         } else if rest.starts_with(OPEN) {
             reasoned = true;
             answer.push_str(&text[copied..at]);
-            search = rest
+            copied = rest
                 .find(CLOSE)
                 .map_or(text.len(), |i| at + i + CLOSE.len());
-            copied = search;
+            search = after_bare_json(text, copied);
         } else if rest.starts_with(CLOSE) && !reasoned {
             reasoned = true;
-            search = at + CLOSE.len();
-            copied = search;
+            copied = at + CLOSE.len();
+            search = after_bare_json(text, copied);
         } else {
             search = at + 1;
         }
@@ -126,6 +127,14 @@ fn without_reasoning(text: &str) -> String {
 
     answer.push_str(&text[copied..]);
     answer
+}
+
+/// The end of `text` when all of it from `at` is a single JSON value, else `at`.
+fn after_bare_json(text: &str, at: usize) -> usize {
+    match serde_json::from_str::<serde::de::IgnoredAny>(&text[at..]) {
+        Ok(_) => text.len(),
+        Err(_) => at,
+    }
 }
 
 /// Parse one JSON snippet (object or array of objects) into tool calls,
@@ -726,12 +735,26 @@ mod tests {
     #[test]
     fn think_tags_in_an_argument_are_kept() {
         for tags in ["<think>", "</think>", "<think>x</think>"] {
-            let text = format!(
-                "```tool_call\n{{\"name\": \"write\", \"arguments\": {{\"text\": \"{tags}\"}}}}\n```"
-            );
-            let calls = parse_tool_calls(&text);
-            assert_eq!(calls.len(), 1, "{text}");
-            assert_eq!(calls[0].arguments["text"], tags);
+            let call = |text: &str| {
+                format!("{{\"name\": \"write\", \"arguments\": {{\"text\": \"{text}\"}}}}")
+            };
+            let bare = call(&format!("{tags}hello"));
+            for (text, expected) in [
+                (
+                    format!("```tool_call\n{}\n```", call(tags)),
+                    tags.to_string(),
+                ),
+                (format!(" {bare}\n"), format!("{tags}hello")),
+                (
+                    format!("<think>Go.</think>\n{bare}"),
+                    format!("{tags}hello"),
+                ),
+                (format!("Go.</think>\n{bare}"), format!("{tags}hello")),
+            ] {
+                let calls = parse_tool_calls(&text);
+                assert_eq!(calls.len(), 1, "{text}");
+                assert_eq!(calls[0].arguments["text"], expected, "{text}");
+            }
         }
     }
 }
