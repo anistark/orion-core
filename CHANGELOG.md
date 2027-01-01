@@ -4,6 +4,9 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Documented
+- Add a runnable example that saves a conversation and resumes an unanswered user message.
+
 ### Fixed
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
 

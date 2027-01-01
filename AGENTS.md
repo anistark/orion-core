@@ -26,7 +26,8 @@ Orion (full name: **Orion Agent Harness**) is a backend-agnostic agent harness f
 │   └── tools.rs                # Tool trait, ToolContext, ToolSchema, ToolOutput, parse_tool_calls
 ├── examples/
 │   ├── mock_backend.rs         # Runnable in-process backend (quick start)
-│   └── openai_backend.rs       # Streaming OpenAI-compatible backend (http-backend feature)
+│   ├── openai_backend.rs       # Streaming OpenAI-compatible backend (http-backend feature)
+│   └── save_and_resume.rs      # Persist and resume a conversation
 ├── tests/                      # Integration + property tests (context, prune, template, tool, long-running)
 ├── benches/context_bench.rs    # Criterion benchmarks for the context pipeline
 ├── .github/workflows/ci.yml    # fmt + clippy + test on stable & MSRV 1.95
