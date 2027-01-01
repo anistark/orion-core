@@ -110,6 +110,8 @@ pub mod messages;
 /// and the MCP servers and skills plugins ship.
 #[cfg(feature = "plugins")]
 pub mod plugins;
+/// When to ask an unreachable backend again: [`RetryPolicy`].
+pub mod retry;
 /// Agent Skills (feature `skills`): `SKILL.md` folders and the `load_skill` tool.
 #[cfg(feature = "skills")]
 pub mod skills;
@@ -133,6 +135,7 @@ pub use error::{CoreError, CoreResult};
 pub use events::AgentEvent;
 pub use inbox::Inbox;
 pub use messages::{Message, Role, ToolCall, ToolResult};
+pub use retry::RetryPolicy;
 pub use template::{
     detect_template, template_from_name, AlpacaTemplate, ChatMLTemplate, ChatTemplate,
     CommandRTemplate, DeepSeekTemplate, GemmaTemplate, Llama2Template, Llama3Template,

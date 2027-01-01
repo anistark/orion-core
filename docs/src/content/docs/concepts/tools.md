@@ -10,7 +10,7 @@ description: Define tools the model can call, and let the agent run the loop.
 Each tool has a name, label, description, a JSON Schema for its parameters, and an async `execute` function. `execute` is handed a `ToolContext` for the call:
 
 - `ctx.call_id()` and `ctx.tool_name()`: which call this is.
-- `ctx.is_aborted()` and `ctx.abort_flag()`: the run's stop flag. Stopping a run does not skip the rest of a tool round, so a long tool should check it and return early.
+- `ctx.is_aborted()` and `ctx.abort_flag()`: the run's stop flag. Stopping a run skips the calls that have not started, but it does not interrupt a running one, so a long tool should check the flag and return early.
 - `ctx.update(partial)`: stream progress as a `ToolExecUpdate` event.
 - `ctx.forward(event)`: pass an event from work the tool runs into the run, wrapped as `Nested` under this call.
 - `ctx.run_child(&mut agent, task, backend)`: run another agent and answer with its reply. See [Long-running work](../long-running/#child-agents).
@@ -69,7 +69,7 @@ Templates advertise (and `parse_tool_calls` reads) a fenced JSON block:
 ```
 ````
 
-A JSON **array** invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments`, also counts, so smaller models still trigger tools when they drift from the exact format. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
+A JSON **array** invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments`, also counts, so smaller models still trigger tools when they drift from the exact format. A call inside `<think>...</think>` is a draft and never runs, also when the block is not closed or its opening tag was part of the prompt. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
 
 ## Gating tool calls
 

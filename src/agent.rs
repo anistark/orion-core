@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "tools")]
 use async_trait::async_trait;
@@ -12,6 +13,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::events::AgentEvent;
 use crate::inbox::{Inbound, Inbox};
 use crate::messages::{Message, Role, ToolCall};
+use crate::retry::RetryPolicy;
 use crate::template::{ChatMLTemplate, ChatTemplate};
 use crate::tools::{parse_tool_calls, ToolSchema};
 #[cfg(feature = "tools")]
@@ -34,6 +36,13 @@ const SUMMARY_SYSTEM: &str = "You summarize conversations faithfully and concise
 /// conversation is picked up again.
 const INTERRUPTED: &str = "The run stopped before this call finished, so it has no result. \
      It may or may not have taken effect.";
+
+/// The result recorded for a call that had not started when the run was stopped.
+#[cfg(feature = "tools")]
+const SKIPPED: &str = "Not run: the run was stopped before this call started.";
+
+/// How often a wait before a retry looks at the abort flag, which cannot be awaited.
+const ABORT_POLL: Duration = Duration::from_millis(50);
 
 /// Agent configuration.
 #[derive(Debug, Clone)]
@@ -167,6 +176,7 @@ pub struct Agent {
     #[cfg(feature = "tools")]
     approval_hook: Option<Arc<dyn ApprovalHook>>,
     template: Arc<dyn ChatTemplate>,
+    retry: Option<RetryPolicy>,
     abort: Arc<AtomicBool>,
     /// The abort flag is a parent's, lent for a child run, and is not this agent's to clear.
     abort_lent: bool,
@@ -197,6 +207,7 @@ impl Agent {
             #[cfg(feature = "tools")]
             approval_hook: None,
             template,
+            retry: None,
             abort: Arc::new(AtomicBool::new(false)),
             abort_lent: false,
             inbox: Inbox::default(),
@@ -270,6 +281,18 @@ impl Agent {
         }
     }
 
+    /// Ask an unreachable backend again, as `policy` says, before a run gives up on it.
+    ///
+    /// Each retry is reported as an [`AgentEvent::Warning`]. An abort ends the wait for the
+    /// next one. Without a policy, which is the default, the first failure ends the run.
+    ///
+    /// The wait is Tokio's, so the runtime needs its time driver (`enable_time`).
+    /// `Runtime::new` and `#[tokio::main]` turn it on.
+    pub fn set_retry_policy(&mut self, policy: RetryPolicy) {
+        log::debug!("Agent retry policy: {policy:?}");
+        self.retry = Some(policy);
+    }
+
     /// Swap the chat template at runtime (e.g. after detecting the model family).
     pub fn set_template(&mut self, template: Arc<dyn ChatTemplate>) {
         log::debug!("Agent template updated: {}", template.name());
@@ -278,9 +301,24 @@ impl Agent {
 
     /// Register the tools the agent may invoke during a prompt.
     ///
+    /// When several tools share a name, only the first is kept and the others are
+    /// dropped with a `log::warn!` naming each dropped tool. Names are compared
+    /// exactly, and the remaining tools keep their original order.
+    ///
     /// Available only with the `tools` feature (enabled by default).
     #[cfg(feature = "tools")]
     pub fn set_tools(&mut self, tools: Vec<Box<dyn Tool>>) {
+        let mut names = std::collections::HashSet::new();
+        let tools: Vec<Box<dyn Tool>> = tools
+            .into_iter()
+            .filter(|t| {
+                let fresh = names.insert(t.name().to_string());
+                if !fresh {
+                    log::warn!("skipping duplicate tool '{}'", t.name());
+                }
+                fresh
+            })
+            .collect();
         log::debug!("Agent tools set: count={}", tools.len());
         self.tools = tools;
     }
@@ -326,8 +364,9 @@ impl Agent {
     /// Request cancellation of an in-flight run.
     ///
     /// The backend stops generating, tools see it through `ToolContext::is_aborted`,
-    /// and a child agent started with `ToolContext::run_child` stops too. A tool round that has started runs its remaining calls before the loop
-    /// stops.
+    /// and a child agent started with `ToolContext::run_child` stops too. Tool calls
+    /// that have not started are skipped: each gets an error result saying it was not
+    /// run, and the approval hook is not asked about it.
     pub fn abort(&self) {
         log::debug!("Agent abort requested");
         self.abort.store(true, Ordering::Relaxed);
@@ -675,7 +714,7 @@ impl Agent {
             }
             tx.send(AgentEvent::TurnStart).ok();
 
-            let gen = match self.generate_once(backend, tx).await {
+            let gen = match self.generate(backend, tx).await {
                 Ok(gen) => gen,
                 Err(CoreError::Aborted) => {
                     // Aborted mid-generation: record an (empty) assistant turn
@@ -843,14 +882,19 @@ impl Agent {
         for call in tool_calls {
             // Consult the approval hook (if installed) before touching the tool.
             // A denial is turned into an error result the model can see and
-            // react to; it never aborts the loop.
-            let decision = match &self.approval_hook {
-                Some(hook) => hook.review(call).await,
-                None => ApprovalDecision::Approve,
+            // react to; it never aborts the loop. Once the run is stopped, nobody
+            // is asked any more.
+            let decision = if self.abort.load(Ordering::Relaxed) {
+                None
+            } else {
+                Some(match &self.approval_hook {
+                    Some(hook) => hook.review(call).await,
+                    None => ApprovalDecision::Approve,
+                })
             };
 
             let result = match decision {
-                ApprovalDecision::Deny { reason } => {
+                Some(ApprovalDecision::Deny { reason }) => {
                     log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
                     tx.send(AgentEvent::ToolDenied {
                         tool_call_id: call.id.clone(),
@@ -866,7 +910,8 @@ impl Agent {
                         pending: false,
                     }
                 }
-                ApprovalDecision::Approve => {
+                // The run can also be stopped while the hook is asked.
+                Some(ApprovalDecision::Approve) if !self.abort.load(Ordering::Relaxed) => {
                     tx.send(AgentEvent::ToolExecStart {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -896,6 +941,16 @@ impl Agent {
                     })
                     .ok();
                     result
+                }
+                _ => {
+                    log::info!("Agent::prompt: tool '{}' skipped: run stopped", call.name);
+                    ToolResult {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: SKIPPED.into(),
+                        is_error: true,
+                        pending: false,
+                    }
                 }
             };
 
@@ -1019,16 +1074,65 @@ impl Agent {
         reply.ok_or_else(|| CoreError::Agent("The agent produced no reply".into()))
     }
 
+    /// Run a generation, and run it again while the [`RetryPolicy`] allows that.
+    async fn generate(
+        &self,
+        backend: &Backend,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<GenerationResult> {
+        let mut failed = 0;
+        loop {
+            let streamed = Arc::new(AtomicBool::new(false));
+            let error = match self.generate_once(backend, tx, streamed.clone()).await {
+                Err(error @ CoreError::BackendUnreachable(_)) => error,
+                done => return done,
+            };
+            failed += 1;
+            let wait = self.retry.as_ref().and_then(|p| p.wait_after(failed));
+            let Some(wait) = wait.filter(|_| {
+                !streamed.load(Ordering::Relaxed) && !self.abort.load(Ordering::Relaxed)
+            }) else {
+                return Err(error);
+            };
+
+            log::warn!("Agent: {error}, trying again in {wait:?}");
+            tx.send(AgentEvent::Warning {
+                message: format!(
+                    "{error}. Trying again in {:.1} s (retry {failed})",
+                    wait.as_secs_f64()
+                ),
+            })
+            .ok();
+            self.wait_unless_aborted(wait).await?;
+        }
+    }
+
+    async fn wait_unless_aborted(&self, wait: Duration) -> CoreResult<()> {
+        let start = Instant::now();
+        loop {
+            if self.abort.load(Ordering::Relaxed) {
+                return Err(CoreError::Aborted);
+            }
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(left.min(ABORT_POLL)).await;
+        }
+    }
+
     /// Run a single LLM generation over the current conversation.
     ///
     /// Prepares context (prune + template) and calls the backend on a blocking
     /// thread, streaming `MessageDelta` tokens and emitting `ContextBudget`.
     /// Returns the completed [`GenerationResult`], or a `CoreError` (context
     /// overflow, backend-not-ready, `Aborted`, or a generation failure).
+    /// Sets `streamed` with the first token.
     async fn generate_once(
         &self,
         backend: &Backend,
         tx: &mpsc::UnboundedSender<AgentEvent>,
+        streamed: Arc<AtomicBool>,
     ) -> CoreResult<GenerationResult> {
         let messages = self.messages.clone();
         let system_prompt = self.config.system_prompt.clone();
@@ -1042,6 +1146,7 @@ impl Agent {
         let budget_tx = tx.clone();
 
         let on_token: TokenCallback = Box::new(move |token, count, tps| {
+            streamed.store(true, Ordering::Relaxed);
             token_tx
                 .send(AgentEvent::MessageDelta {
                     delta: token.to_string(),
@@ -1146,15 +1251,12 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<ToolOutput> {
         let Some(tool) = self.tools.iter().find(|t| t.name() == call.name) else {
-            let available = if self.tools.is_empty() {
-                "none".to_string()
-            } else {
-                self.tools
-                    .iter()
-                    .map(|t| t.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+            let available = self
+                .tools
+                .iter()
+                .map(|t| t.name())
+                .collect::<Vec<_>>()
+                .join(", ");
             return Err(CoreError::Tool(format!(
                 "unknown tool: {}. Available tools: {}",
                 call.name, available

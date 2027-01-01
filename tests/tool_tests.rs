@@ -158,6 +158,24 @@ async fn runs_tool_then_returns_final_answer() {
 }
 
 #[tokio::test]
+async fn a_call_drafted_while_thinking_does_not_run() {
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![Box::new(AddTool)]);
+
+    let reply = "<think>\n```tool_call\n{\"name\": \"add\", \"arguments\": {\"a\": 2, \"b\": 3}}\n```\n</think>\nhi";
+    let backend: Arc<dyn LlmBackend> = Arc::new(ScriptedBackend::new(vec![reply, "again"]));
+
+    let events = run(&mut agent, backend, "What is 2 + 3?").await;
+
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolExecStart { .. })));
+    let last = agent.messages().last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.content, reply);
+}
+
+#[tokio::test]
 async fn no_tools_registered_skips_parsing() {
     // With no tools, even a tool_call-looking reply is treated as the answer.
     let mut agent = Agent::new(AgentConfig::default());
@@ -234,6 +252,130 @@ async fn max_tool_iterations_guard_trips() {
         turn_starts, 3,
         "should stop after max_tool_iterations turns"
     );
+}
+
+struct NamedTool {
+    name: &'static str,
+    marker: &'static str,
+}
+
+#[async_trait]
+impl Tool for NamedTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn label(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        self.marker
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+    async fn execute(&self, _: serde_json::Value, _: &ToolContext) -> CoreResult<ToolOutput> {
+        Ok(ToolOutput::new(self.marker))
+    }
+}
+
+struct RecordingBackend {
+    inner: ScriptedBackend,
+    prompts: std::sync::Mutex<Vec<String>>,
+}
+
+impl LlmBackend for RecordingBackend {
+    fn generate(
+        &self,
+        prompt: &str,
+        params: &InferenceParams,
+        abort: Arc<AtomicBool>,
+        on_token: TokenCallback,
+    ) -> CoreResult<GenerationResult> {
+        self.prompts.lock().unwrap().push(prompt.to_string());
+        self.inner.generate(prompt, params, abort, on_token)
+    }
+    fn tokenize_count(&self, text: &str) -> CoreResult<u32> {
+        self.inner.tokenize_count(text)
+    }
+    fn is_ready(&self) -> bool {
+        true
+    }
+}
+
+fn named(name: &'static str, marker: &'static str) -> Box<dyn Tool> {
+    Box::new(NamedTool { name, marker })
+}
+
+fn call(name: &str) -> String {
+    format!("```tool_call\n{{\"name\": \"{name}\", \"arguments\": {{}}}}\n```")
+}
+
+async fn record(agent: &mut Agent, call: String) -> Vec<String> {
+    let backend = Arc::new(RecordingBackend {
+        inner: ScriptedBackend::new(vec![call.as_str(), "done"]),
+        prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    run(agent, backend.clone(), "go").await;
+    let prompts = backend.prompts.lock().unwrap().clone();
+    prompts
+}
+
+#[tokio::test]
+async fn duplicate_tool_names_keep_the_first_tool() {
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![
+        named("lookup", "marker-first"),
+        named("Lookup", "marker-uppercase"),
+        named("lookup", "marker-second"),
+        named("検索", "marker-unicode-first"),
+        named("", "marker-empty-first"),
+        named("検索", "marker-unicode-second"),
+        named("", "marker-empty-second"),
+        named("lookup", "marker-third"),
+    ]);
+
+    let prompts = record(&mut agent, call("lookup")).await;
+    let first = &prompts[0];
+    let kept = [
+        "marker-first",
+        "marker-uppercase",
+        "marker-unicode-first",
+        "marker-empty-first",
+    ];
+    for m in kept {
+        assert_eq!(first.matches(m).count(), 1, "{m} missing:\n{first}");
+    }
+    let positions: Vec<_> = kept.iter().map(|m| first.find(m).unwrap()).collect();
+    assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    for dropped in [
+        "marker-second",
+        "marker-third",
+        "marker-unicode-second",
+        "marker-empty-second",
+    ] {
+        assert!(!first.contains(dropped), "{dropped} shown:\n{first}");
+    }
+    let results: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter(|m| m.role == Role::ToolResult)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(results, vec!["marker-first"]);
+
+    // Registering a new list starts fresh and replaces the previous tools.
+    agent.set_tools(vec![named("lookup", "marker-replacement")]);
+    let prompts = record(&mut agent, call("lookup")).await;
+    assert!(prompts[0].contains("marker-replacement"));
+    let results: Vec<_> = agent
+        .messages()
+        .iter()
+        .filter(|m| m.role == Role::ToolResult)
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(results, vec!["marker-first", "marker-replacement"]);
+
+    agent.set_tools(Vec::new());
 }
 
 struct SecondTool;

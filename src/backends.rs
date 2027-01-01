@@ -8,6 +8,7 @@
 
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,14 @@ use crate::error::{CoreError, CoreResult};
 #[cfg(feature = "chat-backend")]
 use crate::messages::{Message, Role};
 
-/// Default request timeout when none is set.
+/// Default timeout when none is set.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often a wait for the server looks at the abort flag, which cannot be awaited.
+const ABORT_POLL: Duration = Duration::from_millis(50);
+
+/// How many events the blocking path reads ahead of the `on_token` callback.
+const EVENTS_AHEAD: usize = 32;
 
 /// Which OpenAI-compatible endpoint the backend targets.
 ///
@@ -63,7 +70,7 @@ pub struct OpenAiConfig {
     pub api_key: Option<String>,
     /// Which endpoint to target. Defaults to [`OpenAiEndpoint::Chat`].
     pub endpoint: OpenAiEndpoint,
-    /// Per-request timeout.
+    /// How long the server may stay silent. See [`OpenAiConfig::with_timeout`].
     pub timeout: Duration,
 }
 
@@ -92,7 +99,11 @@ impl OpenAiConfig {
         self
     }
 
-    /// Set the per-request timeout.
+    /// Set how long the server may stay silent, 120 seconds by default.
+    ///
+    /// It limits the wait for the response to start, and then the wait for each further
+    /// read of it. It does not limit the whole reply, so a stream that keeps arriving is
+    /// never cut off.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -146,7 +157,8 @@ impl OpenAiHttpBackend {
             blocking: OnceLock::new(),
             #[cfg(feature = "chat-backend")]
             streaming: reqwest::Client::builder()
-                .timeout(config.timeout)
+                .connect_timeout(config.timeout)
+                .read_timeout(config.timeout)
                 .build()
                 .map_err(|e| CoreError::Backend(format!("failed to build HTTP client: {e}")))?,
             config,
@@ -209,22 +221,21 @@ impl LlmBackend for OpenAiHttpBackend {
             req = req.bearer_auth(key);
         }
 
-        // No response at all → the endpoint is unreachable (retryable).
-        let resp = req
-            .send()
-            .map_err(|e| CoreError::BackendUnreachable(format!("request to {url} failed: {e}")))?;
+        // A blocking read cannot be interrupted, so it happens on a thread of its own and
+        // this one stays free to notice an abort.
+        let endpoint = self.config.endpoint;
+        let (sender, events) = sync_channel(EVENTS_AHEAD);
+        std::thread::Builder::new()
+            .name("orion-http".into())
+            .spawn(move || {
+                if let Err(e) = read_reply(req, &url, endpoint, &sender) {
+                    let _ = sender.send(Err(e));
+                }
+            })
+            .map_err(|e| CoreError::Backend(format!("failed to start the HTTP reader: {e}")))?;
 
-        // A response with a non-success status → the endpoint answered with an
-        // error (not retryable without changing the request).
-        let status = resp.status();
-        if !status.is_success() {
-            let detail = resp.text().unwrap_or_default();
-            return Err(CoreError::Backend(format!(
-                "endpoint returned HTTP {}: {}",
-                status.as_u16(),
-                detail.trim()
-            )));
-        }
+        // The first event is empty and says that the response has started.
+        next_event(&events, &abort)?;
 
         let start = Instant::now();
         let mut ttft_ms = 0.0;
@@ -233,21 +244,8 @@ impl LlmBackend for OpenAiHttpBackend {
         let mut usage_prompt: Option<u32> = None;
         let mut usage_completion: Option<u32> = None;
 
-        // Server-Sent Events: `data: {json}` lines, ending with `data: [DONE]`.
-        let reader = BufReader::new(resp);
-        for line in reader.lines() {
-            if abort.load(Ordering::Relaxed) {
-                return Err(CoreError::Aborted);
-            }
-            let line = line
-                .map_err(|e| CoreError::BackendUnreachable(format!("stream read failed: {e}")))?;
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-
-            // The same envelope the async path reads, so the two cannot drift on what a
-            // usage block or a `[DONE]` means.
-            let piece = read_event(data, self.config.endpoint);
+        loop {
+            let piece = next_event(&events, &abort)?;
             usage_prompt = piece.prompt_tokens.or(usage_prompt);
             usage_completion = piece.completion_tokens.or(usage_completion);
 
@@ -278,16 +276,92 @@ impl LlmBackend for OpenAiHttpBackend {
             generation_time_ms: gen_ms,
         })
     }
+}
 
-    fn tokenize_count(&self, text: &str) -> CoreResult<u32> {
-        // The HTTP API exposes no cheap tokenizer, so approximate (~4 chars per
-        // token) for context budgeting. Real generation counts come from the
-        // response `usage` block, not this estimate.
-        Ok((text.chars().count() as u32 / 4).max(1))
+/// Send `request` and hand over what the reply holds: an empty [`Piece`] once the response
+/// has started, then one per line, the last of them `done`.
+///
+/// Returns early when nobody is listening any more, which is how an abort ends it.
+fn read_reply(
+    request: reqwest::blocking::RequestBuilder,
+    url: &str,
+    endpoint: OpenAiEndpoint,
+    events: &SyncSender<CoreResult<Piece>>,
+) -> CoreResult<()> {
+    // No response at all → the endpoint is unreachable (retryable).
+    let resp = request
+        .send()
+        .map_err(|e| CoreError::BackendUnreachable(format!("request to {url} failed: {e}")))?;
+
+    // A response with a non-success status → the endpoint answered with an
+    // error (not retryable without changing the request).
+    let status = resp.status();
+    if !status.is_success() {
+        let detail = resp.text().unwrap_or_default();
+        return Err(CoreError::Backend(format!(
+            "endpoint returned HTTP {}: {}",
+            status.as_u16(),
+            detail.trim()
+        )));
+    }
+    if events.send(Ok(Piece::default())).is_err() {
+        return Ok(());
     }
 
-    fn is_ready(&self) -> bool {
-        true
+    // Server-Sent Events: `data: {json}` lines, ending with `data: [DONE]`.
+    for line in BufReader::new(resp).lines() {
+        let line =
+            line.map_err(|e| CoreError::BackendUnreachable(format!("stream read failed: {e}")))?;
+        // The same envelope the async path reads, so the two cannot drift on what a
+        // usage block or a `[DONE]` means. Any other line, such as a comment, is handed over
+        // empty: that is how this thread finds out that nobody is listening.
+        let piece = line
+            .strip_prefix("data: ")
+            .map_or_else(Piece::default, |data| read_event(data, endpoint));
+        let done = piece.done;
+        if events.send(Ok(piece)).is_err() || done {
+            return Ok(());
+        }
+    }
+
+    // A server may also end its reply by closing the stream.
+    let _ = events.send(Ok(Piece {
+        done: true,
+        ..Piece::default()
+    }));
+    Ok(())
+}
+
+/// Wait for the next event of [`read_reply`], or for an abort.
+fn next_event(events: &Receiver<CoreResult<Piece>>, abort: &AtomicBool) -> CoreResult<Piece> {
+    loop {
+        if abort.load(Ordering::Relaxed) {
+            return Err(CoreError::Aborted);
+        }
+        match events.recv_timeout(ABORT_POLL) {
+            Ok(event) => return event,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(CoreError::Backend("the HTTP reader stopped early".into()));
+            }
+        }
+    }
+}
+
+/// Wait for `work`, or for an abort, which drops it and with it the request.
+#[cfg(feature = "chat-backend")]
+async fn or_abort<T>(
+    abort: &AtomicBool,
+    work: impl std::future::Future<Output = T>,
+) -> CoreResult<T> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        if abort.load(Ordering::Relaxed) {
+            return Err(CoreError::Aborted);
+        }
+        if let Ok(done) = tokio::time::timeout(ABORT_POLL, work.as_mut()).await {
+            return Ok(done);
+        }
     }
 }
 
@@ -408,14 +482,13 @@ impl ChatBackend for OpenAiHttpBackend {
 
         // No response at all is the endpoint being unreachable, which is retryable. A
         // response carrying an error is the endpoint answering, which is not.
-        let mut response = request
-            .send()
-            .await
+        let mut response = or_abort(&abort, request.send())
+            .await?
             .map_err(|e| CoreError::BackendUnreachable(format!("request to {url} failed: {e}")))?;
 
         let status = response.status();
         if !status.is_success() {
-            let detail = response.text().await.unwrap_or_default();
+            let detail = or_abort(&abort, response.text()).await?.unwrap_or_default();
             return Err(CoreError::Backend(format!(
                 "endpoint returned HTTP {}: {}",
                 status.as_u16(),
@@ -429,32 +502,32 @@ impl ChatBackend for OpenAiHttpBackend {
         let mut streamed: u32 = 0;
         let mut usage_prompt: Option<u32> = None;
         let mut usage_completion: Option<u32> = None;
-        // A read off the wire is a length of bytes, not a line: one event can arrive split
-        // across two and two can arrive in one, so the remainder waits for its newline.
-        let mut pending = String::new();
+        // A read can split a UTF-8 character. Decode only complete SSE lines.
+        let mut pending = Vec::new();
         let mut finished = false;
 
         while !finished {
-            if abort.load(Ordering::Relaxed) {
-                return Err(CoreError::Aborted);
-            }
-
-            let Some(bytes) = response
-                .chunk()
-                .await
+            let Some(bytes) = or_abort(&abort, response.chunk())
+                .await?
                 .map_err(|e| CoreError::BackendUnreachable(format!("stream read failed: {e}")))?
             else {
                 break;
             };
-            pending.push_str(&String::from_utf8_lossy(&bytes));
-
-            while let Some(at) = pending.find('\n') {
-                let line: String = pending.drain(..=at).collect();
-                let Some(data) = line.trim_end().strip_prefix("data: ") else {
+            for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+                pending.extend_from_slice(part);
+                if !part.ends_with(b"\n") {
+                    continue;
+                }
+                let line = String::from_utf8_lossy(&pending);
+                let piece = line
+                    .trim_end()
+                    .strip_prefix("data: ")
+                    .map(|data| read_event(data, OpenAiEndpoint::Chat));
+                pending.clear();
+                let Some(piece) = piece else {
                     continue;
                 };
 
-                let piece = read_event(data, OpenAiEndpoint::Chat);
                 usage_prompt = piece.prompt_tokens.or(usage_prompt);
                 usage_completion = piece.completion_tokens.or(usage_completion);
 

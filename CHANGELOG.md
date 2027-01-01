@@ -4,11 +4,26 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ## [Unreleased]
 
+### Added
+- `Agent::set_retry_policy` and `RetryPolicy`: ask a backend that fails with `BackendUnreachable` again, after a wait that grows, as long as the reply has streamed no text. Each retry is reported as a `Warning`, and an abort ends the wait. Without a policy nothing changes (#37).
+
+### Documented
+- Add a runnable example that saves a conversation and resumes an unanswered user message.
+
 ### Changed
+- Stopping a run skips the tool calls of the round that have not started, instead of running them all. Each gets an error result saying it was not run, and the approval hook is not asked about it (#28).
 - Errors for unknown tools now list the registered tool names, so the model can correct the call.
 
 ### Fixed
+- `Agent::set_tools` keeps only the first tool of each name and logs a warning for every duplicate it drops.
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
+- The async HTTP chat backend preserves UTF-8 characters split across reads in a streamed reply (#14).
+- `OpenAiHttpBackend` no longer cuts off a chat reply that is still arriving when the timeout passes. `OpenAiConfig::with_timeout` now limits how long the server may stay silent, on both paths, rather than the whole reply (#32).
+- Aborting an `OpenAiHttpBackend` generation takes effect at once on both paths, also while the server is silent or has not answered yet (#33).
+- A tool call the model only drafts inside `<think>...</think>` is no longer run. An unclosed block counts as reasoning to the end of the reply, and a reply with only `</think>` counts as reasoning up to it (#24).
+
+### Documented
+- Add a runnable mock-backend example of tool execution and the host approval hook.
 
 ## [0.10.0] - 2026-11-03
 

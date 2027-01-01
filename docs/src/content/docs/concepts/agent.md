@@ -78,7 +78,15 @@ agent.needs_reply();                          // does the conversation end unans
 agent.abort();
 ```
 
-`abort` signals the shared `AtomicBool` the backend checks each token, so a running generation stops promptly. The run records an empty assistant turn, emits `AgentEnd` and returns `Ok(())`, not an [error](../errors/). If tools are running, the round's remaining calls still run and the loop stops after it. Tools see the same flag through `ToolContext::is_aborted`, and a child agent run with `ToolContext::run_child` stops with its parent.
+`abort` signals the shared `AtomicBool` the backend checks each token, so a running generation stops promptly. The run records an empty assistant turn, emits `AgentEnd` and returns `Ok(())`, not an [error](../errors/). If tools are running, the calls of the round that have not started are skipped, and the loop stops after it. Each skipped call gets an error result saying it was not run, so the conversation can be continued. Tools see the same flag through `ToolContext::is_aborted`, and a child agent run with `ToolContext::run_child` stops with its parent.
+
+## Retrying an unreachable backend
+
+```rust
+agent.set_retry_policy(RetryPolicy::new(3)); // three attempts in all
+```
+
+By default, a server that is restarting ends the run. With a policy, the agent asks a backend that failed with [`BackendUnreachable`](../errors/#coreerrorbackendunreachable) again, as long as the reply has streamed no text. It waits up to 500 ms before the first retry and up to twice as long before each further one, at most 30 seconds. `with_delay` and `with_max_delay` change that. Each retry arrives as a `Warning` event, and `abort` ends the wait. The summarization pass of `PruneStrategy::Summarize` isn't retried.
 
 ## Tools and templates
 

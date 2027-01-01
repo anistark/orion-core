@@ -121,7 +121,9 @@ let backend: Arc<dyn LlmBackend> = Arc::new(OpenAiHttpBackend::new(config).unwra
 // agent.prompt("Hello", backend, tx).await?;
 ```
 
-Tokens stream through `on_token` as they arrive, and the returned `GenerationResult` carries the **real** token counts from the response's `usage` block (not an estimate). The abort flag is honored between chunks. Because `generate` is synchronous, the backend blocks on I/O. The agent loop already drives it on a blocking thread, so no extra work is needed.
+Tokens stream through `on_token` as they arrive, and the returned `GenerationResult` carries the **real** token counts from the response's `usage` block (not an estimate). An abort takes effect promptly, even while the server is silent. Because `generate` is synchronous, the backend blocks on I/O. The agent loop already drives it on a blocking thread, so no extra work is needed.
+
+`OpenAiConfig::with_timeout(...)` sets how long the server may stay silent, 120 seconds by default: before the response starts, and then between two reads of it. A long reply that keeps arriving is never cut off. Raise it for a slow local server that needs longer to process a long prompt.
 
 ### Choosing the endpoint
 
@@ -132,6 +134,6 @@ Tokens stream through `on_token` as they arrive, and the returned `GenerationRes
 
 ### Distinguishing failures
 
-Transport failures (a refused connection, DNS failure, timeout, or a dropped connection mid-stream) surface as [`CoreError::BackendUnreachable`](../errors/): no response arrived, so the request may be safe to retry or fail over. An endpoint that answers with an error status surfaces as `CoreError::Backend` instead. Your host decides the retry/failover policy. The backend just reports which happened.
+Transport failures (a refused connection, DNS failure, timeout, or a dropped connection mid-stream) surface as [`CoreError::BackendUnreachable`](../errors/): no response arrived, so the request may be safe to retry or fail over. An endpoint that answers with an error status surfaces as `CoreError::Backend` instead. Your host decides the retry/failover policy, and [`Agent::set_retry_policy`](../agent/#retrying-an-unreachable-backend) retries the unreachable case for it. The backend just reports which happened.
 
 The [`openai_backend` example](../../reference/examples/) drives this backend end to end and is the best reference for wiring it up.
