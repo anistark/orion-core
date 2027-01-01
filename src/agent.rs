@@ -278,9 +278,24 @@ impl Agent {
 
     /// Register the tools the agent may invoke during a prompt.
     ///
+    /// When several tools share a name, only the first is kept and the others are
+    /// dropped with a `log::warn!` naming each dropped tool. Names are compared
+    /// exactly, and the remaining tools keep their original order.
+    ///
     /// Available only with the `tools` feature (enabled by default).
     #[cfg(feature = "tools")]
     pub fn set_tools(&mut self, tools: Vec<Box<dyn Tool>>) {
+        let mut names = std::collections::HashSet::new();
+        let tools: Vec<Box<dyn Tool>> = tools
+            .into_iter()
+            .filter(|t| {
+                let fresh = names.insert(t.name().to_string());
+                if !fresh {
+                    log::warn!("skipping duplicate tool '{}'", t.name());
+                }
+                fresh
+            })
+            .collect();
         log::debug!("Agent tools set: count={}", tools.len());
         self.tools = tools;
     }

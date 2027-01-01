@@ -8,6 +8,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 - Add a runnable example that saves a conversation and resumes an unanswered user message.
 
 ### Fixed
+- `Agent::set_tools` keeps only the first tool of each name and logs a warning for every duplicate it drops.
 - Restore the four documentation callouts whose text and following sections were rendered incorrectly.
 - The async HTTP chat backend preserves UTF-8 characters split across reads in a streamed reply (#14).
 
