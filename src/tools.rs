@@ -45,6 +45,12 @@ pub struct ParsedToolCall {
 ///    a single JSON object - but only when it carries both `name` and
 ///    `arguments` keys.
 ///
+/// A model's reasoning is left out first, since a call in it is only a draft:
+/// everything between `<think>` and `</think>`, to the end of the message when
+/// the block is never closed, and from its start when only `</think>` is there
+/// (some chat templates put the opening tag in the prompt). The tags mean
+/// nothing inside a fenced block, where they can be part of an argument.
+///
 /// Arbitrary mid-prose substrings are never scanned, so ordinary replies that
 /// merely mention JSON don't produce false positives. Entries without a string
 /// `name` are skipped; a missing `arguments` defaults to an empty object.
@@ -63,6 +69,7 @@ pub struct ParsedToolCall {
 /// assert!(parse_tool_calls("Here is a name field somewhere.").is_empty());
 /// ```
 pub fn parse_tool_calls(text: &str) -> Vec<ParsedToolCall> {
+    let text = &without_reasoning(text);
     let mut calls = Vec::new();
 
     for block in fenced_blocks(text) {
@@ -84,6 +91,41 @@ pub fn parse_tool_calls(text: &str) -> Vec<ParsedToolCall> {
     }
 
     calls
+}
+
+/// The message without its `<think>` blocks.
+fn without_reasoning(text: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+
+    let mut answer = String::new();
+    let mut reasoned = false;
+    let mut copied = 0;
+    let mut search = 0;
+
+    while let Some(rel) = text[search..].find(['`', '<']) {
+        let at = search + rel;
+        let rest = &text[at..];
+        if rest.starts_with("```") {
+            search = fence_span(text, at).1;
+        } else if rest.starts_with(OPEN) {
+            reasoned = true;
+            answer.push_str(&text[copied..at]);
+            search = rest
+                .find(CLOSE)
+                .map_or(text.len(), |i| at + i + CLOSE.len());
+            copied = search;
+        } else if rest.starts_with(CLOSE) && !reasoned {
+            reasoned = true;
+            search = at + CLOSE.len();
+            copied = search;
+        } else {
+            search = at + 1;
+        }
+    }
+
+    answer.push_str(&text[copied..]);
+    answer
 }
 
 /// Parse one JSON snippet (object or array of objects) into tool calls,
@@ -136,34 +178,31 @@ fn fence_tag(info: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The body of the block whose fence opens at `open`, and where the text after
+/// the block starts.
+fn fence_span(text: &str, open: usize) -> (std::ops::Range<usize>, usize) {
+    // The tag runs to the end of the fence's line, the body to the next fence,
+    // or to EOF if unterminated.
+    let body_start = text[open..].find('\n').map_or(text.len(), |i| open + i + 1);
+    match text[body_start..].find("```") {
+        Some(i) => (body_start..body_start + i, body_start + i + 3),
+        None => (body_start..text.len(), text.len()),
+    }
+}
+
 /// Yield every ```` ``` ````-fenced code block in `text`. Tolerant of leading
 /// indentation on the fence, of stray punctuation around the tag, and of a
 /// missing closing fence at end of input.
 fn fenced_blocks(text: &str) -> Vec<FencedBlock<'_>> {
     let mut blocks = Vec::new();
-    let bytes = text.as_bytes();
     let mut search = 0;
 
     while let Some(rel) = text[search..].find("```") {
         let open = search + rel;
-        // Tag runs from after the fence to the end of that line.
-        let after_fence = open + 3;
-        let line_end = text[after_fence..]
-            .find('\n')
-            .map(|i| after_fence + i)
-            .unwrap_or(bytes.len());
-        let tag = fence_tag(&text[after_fence..line_end]);
-        let body_start = (line_end + 1).min(bytes.len());
-
-        // Body runs to the next closing fence, or to EOF if unterminated.
-        let (body_end, next) = match text[body_start..].find("```") {
-            Some(i) => (body_start + i, body_start + i + 3),
-            None => (bytes.len(), bytes.len()),
-        };
-
+        let (body, next) = fence_span(text, open);
         blocks.push(FencedBlock {
-            tag,
-            body: &text[body_start..body_end],
+            tag: fence_tag(&text[open + 3..body.start]),
+            body: &text[body],
         });
         search = next;
     }
@@ -635,5 +674,64 @@ mod tests {
         let calls = parse_tool_calls(text);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "now");
+    }
+
+    fn names(text: &str) -> Vec<String> {
+        parse_tool_calls(text).into_iter().map(|c| c.name).collect()
+    }
+
+    fn call(name: &str) -> String {
+        format!("```tool_call\n{{\"name\": \"{name}\", \"arguments\": {{}}}}\n```")
+    }
+
+    #[test]
+    fn a_call_drafted_while_reasoning_is_not_made() {
+        let (draft, real) = (call("draft"), call("real"));
+        for (text, expected) in [
+            (format!("<think>{draft}</think>\nhi"), vec![]),
+            (format!("<think>{draft}</think>\n{real}"), vec!["real"]),
+            (
+                format!("<think>{draft}</think>{real}<think>{draft}</think>{real}"),
+                vec!["real", "real"],
+            ),
+            // cut off while reasoning
+            (format!("<think>\nI could run\n{draft}"), vec![]),
+            (format!("{real}\n<think>{draft}"), vec!["real"]),
+            // the opening tag was part of the prompt
+            (format!("{draft}\n</think>\nhi"), vec![]),
+            (format!("{draft}\n</think>\n{real}"), vec!["real"]),
+            // a draft whose own fence is left open
+            (
+                format!("<think>```tool_call\n{{</think>\n{real}"),
+                vec!["real"],
+            ),
+            // a second closing tag takes nothing back
+            (
+                format!("<think>{draft}</think>{real}</think>"),
+                vec!["real"],
+            ),
+            (
+                "<think>{\"name\": \"draft\", \"arguments\": {}}</think>".into(),
+                vec![],
+            ),
+            (
+                "<think>Go.</think>{\"name\": \"real\", \"arguments\": {}}".into(),
+                vec!["real"],
+            ),
+        ] {
+            assert_eq!(names(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn think_tags_in_an_argument_are_kept() {
+        for tags in ["<think>", "</think>", "<think>x</think>"] {
+            let text = format!(
+                "```tool_call\n{{\"name\": \"write\", \"arguments\": {{\"text\": \"{tags}\"}}}}\n```"
+            );
+            let calls = parse_tool_calls(&text);
+            assert_eq!(calls.len(), 1, "{text}");
+            assert_eq!(calls[0].arguments["text"], tags);
+        }
     }
 }

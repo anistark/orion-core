@@ -378,7 +378,7 @@ Run `cargo run --example tools` to see a no-network tool and approval hook in ac
 ```
 ````
 
-A JSON array invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments` also count, so smaller models still trigger tools when they drift from the exact format. Register tools with `agent.set_tools(vec![Box::new(MyTool)])`. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
+A JSON array invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments` also count, so smaller models still trigger tools when they drift from the exact format. Register tools with `agent.set_tools(vec![Box::new(MyTool)])`. A call inside `<think>...</think>` is a draft and never runs, also when the block is not closed or its opening tag was part of the prompt. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
 
 Define tools the model can call. Each tool has a name, description, JSON Schema for parameters, and an async `execute` function. `execute` is handed a `ToolContext` for the call: its id, the run's stop flag (`ctx.is_aborted()`), `ctx.update(..)` for progress, and `ctx.run_child(..)` for running another agent (see [Long-running work](#long-running-work)).
 
