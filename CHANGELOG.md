@@ -6,6 +6,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 
 ### Added
 - `Agent::set_retry_policy` and `RetryPolicy`: ask a backend that fails with `BackendUnreachable` again, after a wait that grows, as long as the reply has streamed no text. Each retry is reported as a `Warning`, and an abort ends the wait. Without a policy nothing changes (#37).
+- `Tool::can_overlap`: a tool that only reads can let its calls run at the same time as other calls of the turn. Neighbouring calls that allow it run together, up to eight at a time. The approval hook is still asked about one call at a time, and results are recorded in call order. It is off by default, and then nothing changes (#30).
 
 ### Documented
 - Add a runnable example that saves a conversation and resumes an unanswered user message.
