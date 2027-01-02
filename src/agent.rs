@@ -336,11 +336,15 @@ impl Agent {
         self.approval_hook = Some(hook);
     }
 
-    /// Clear the conversation history.
+    /// Clear the conversation history and any queued items in the agent's inbox.
+    ///
+    /// Existing [`Inbox`] handles remain usable: items pushed after clearing are read
+    /// by the next run as usual.
     pub fn clear(&mut self) {
         let count = self.messages.len();
         self.messages.clear();
-        log::debug!("Agent conversation cleared: {count} messages removed");
+        self.inbox.clear();
+        log::debug!("Agent conversation cleared: {count} messages removed and inbox emptied");
     }
 
     /// Replace the entire conversation (e.g. when restoring a saved session).

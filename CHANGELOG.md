@@ -11,6 +11,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 - Add a runnable example that saves a conversation and resumes an unanswered user message.
 
 ### Changed
+- `Agent::clear` now empties the agent's inbox alongside the conversation history; existing `Inbox` handles remain usable for subsequent runs (#31).
 - Stopping a run skips the tool calls of the round that have not started, instead of running them all. Each gets an error result saying it was not run, and the approval hook is not asked about it (#28).
 - Errors for unknown tools now list the registered tool names, so the model can correct the call.
 - The agent checks a call's arguments against the tool's schema before the approval hook and the tool see it. A call that misses a `required` field or gives a field the wrong `type` gets an error result naming the field. This also refuses a value a tool converted itself until now, such as `"5"` for an `integer` (#29).
