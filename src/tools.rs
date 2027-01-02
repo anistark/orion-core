@@ -45,6 +45,13 @@ pub struct ParsedToolCall {
 ///    a single JSON object - but only when it carries both `name` and
 ///    `arguments` keys.
 ///
+/// A model's reasoning is left out first, since a call in it is only a draft:
+/// everything between `<think>` and `</think>`, to the end of the message when
+/// the block is never closed, and from its start when only `</think>` is there
+/// (some chat templates put the opening tag in the prompt). The tags mean
+/// nothing inside a fenced block or a bare JSON call, where they can be part of
+/// an argument.
+///
 /// Arbitrary mid-prose substrings are never scanned, so ordinary replies that
 /// merely mention JSON don't produce false positives. Entries without a string
 /// `name` are skipped; a missing `arguments` defaults to an empty object.
@@ -63,6 +70,7 @@ pub struct ParsedToolCall {
 /// assert!(parse_tool_calls("Here is a name field somewhere.").is_empty());
 /// ```
 pub fn parse_tool_calls(text: &str) -> Vec<ParsedToolCall> {
+    let text = &without_reasoning(text);
     let mut calls = Vec::new();
 
     for block in fenced_blocks(text) {
@@ -84,6 +92,49 @@ pub fn parse_tool_calls(text: &str) -> Vec<ParsedToolCall> {
     }
 
     calls
+}
+
+/// The message without its `<think>` blocks.
+fn without_reasoning(text: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+
+    let mut answer = String::new();
+    let mut reasoned = false;
+    let mut copied = 0;
+    let mut search = after_bare_json(text, 0);
+
+    while let Some(rel) = text[search..].find(['`', '<']) {
+        let at = search + rel;
+        let rest = &text[at..];
+        if rest.starts_with("```") {
+            search = fence_span(text, at).1;
+        } else if rest.starts_with(OPEN) {
+            reasoned = true;
+            answer.push_str(&text[copied..at]);
+            copied = rest
+                .find(CLOSE)
+                .map_or(text.len(), |i| at + i + CLOSE.len());
+            search = after_bare_json(text, copied);
+        } else if rest.starts_with(CLOSE) && !reasoned {
+            reasoned = true;
+            copied = at + CLOSE.len();
+            search = after_bare_json(text, copied);
+        } else {
+            search = at + 1;
+        }
+    }
+
+    answer.push_str(&text[copied..]);
+    answer
+}
+
+/// The end of `text` when all of it from `at` is a single JSON value, else `at`.
+fn after_bare_json(text: &str, at: usize) -> usize {
+    match serde_json::from_str::<serde::de::IgnoredAny>(&text[at..]) {
+        Ok(_) => text.len(),
+        Err(_) => at,
+    }
 }
 
 /// Parse one JSON snippet (object or array of objects) into tool calls,
@@ -121,6 +172,127 @@ fn call_from_value(value: &serde_json::Value) -> Option<ParsedToolCall> {
     Some(ParsedToolCall { name, arguments })
 }
 
+/// Check a call's arguments against its tool's JSON Schema and say which field is wrong.
+///
+/// Only `type`, `required`, `properties` and `items` are read. The rest of a schema is left
+/// to the tool, so a valid call is never refused.
+#[cfg(feature = "tools")]
+pub(crate) fn check_arguments(
+    schema: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Result<(), String> {
+    if arguments.is_null() {
+        // Some models write `null` when there is nothing to pass.
+        return check_value(schema, &serde_json::json!({}), "");
+    }
+    check_value(schema, arguments, "")
+}
+
+/// Check the value at `path`, which is empty for the arguments themselves.
+#[cfg(feature = "tools")]
+fn check_value(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    use serde_json::Value;
+
+    // Up to draft 7, `$ref` overrules every keyword beside it.
+    if schema.get("$ref").is_some() {
+        return Ok(());
+    }
+
+    let types: Vec<&str> = match schema.get("type") {
+        Some(Value::String(name)) => vec![name.as_str()],
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|n| n.as_str().unwrap_or_default())
+            .collect(),
+        _ => Vec::new(),
+    };
+    // OpenAPI writes a type that allows null as `nullable: true`.
+    let null_allowed = value.is_null() && schema.get("nullable") == Some(&Value::Bool(true));
+    if !types.is_empty() && !null_allowed && !types.iter().any(|t| is_of_type(value, t)) {
+        let field = match path {
+            "" => "the arguments".to_string(),
+            path => format!("`{path}`"),
+        };
+        return Err(format!(
+            "{field} must be of type {}, not {}",
+            types.join(" or "),
+            type_name(value)
+        ));
+    }
+
+    match value {
+        Value::Object(fields) => {
+            let required: Vec<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|names| names.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let path_of = |name: &str| match path {
+                "" => name.to_string(),
+                path => format!("{path}.{name}"),
+            };
+
+            let missing: Vec<String> = required
+                .iter()
+                .filter(|name| !fields.contains_key(**name))
+                .map(|name| format!("`{}`", path_of(name)))
+                .collect();
+            if !missing.is_empty() {
+                return Err(format!("missing required {}", missing.join(", ")));
+            }
+
+            for (name, value) in fields {
+                let Some(schema) = schema.get("properties").and_then(|p| p.get(name)) else {
+                    continue;
+                };
+                // Models also write `null` for an optional field they leave out.
+                if value.is_null() && !required.contains(&name.as_str()) {
+                    continue;
+                }
+                check_value(schema, value, &path_of(name))?;
+            }
+        }
+        // After `prefixItems`, `items` is only about the values that follow.
+        Value::Array(values) if schema.get("prefixItems").is_none() => {
+            if let Some(schema) = schema.get("items") {
+                for (i, value) in values.iter().enumerate() {
+                    check_value(schema, value, &format!("{path}[{i}]"))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Whether `value` is of the JSON Schema type `name`. A name that is not known fits.
+#[cfg(feature = "tools")]
+fn is_of_type(value: &serde_json::Value, name: &str) -> bool {
+    match name {
+        "object" | "array" | "string" | "number" | "boolean" | "null" => type_name(value) == name,
+        "integer" => {
+            value.is_i64() || value.is_u64() || value.as_f64().is_some_and(|n| n.fract() == 0.0)
+        }
+        _ => true,
+    }
+}
+
+#[cfg(feature = "tools")]
+fn type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 /// A fenced code block: its info-string tag (normalized, may be empty) and body.
 struct FencedBlock<'a> {
     tag: String,
@@ -136,34 +308,31 @@ fn fence_tag(info: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The body of the block whose fence opens at `open`, and where the text after
+/// the block starts.
+fn fence_span(text: &str, open: usize) -> (std::ops::Range<usize>, usize) {
+    // The tag runs to the end of the fence's line, the body to the next fence,
+    // or to EOF if unterminated.
+    let body_start = text[open..].find('\n').map_or(text.len(), |i| open + i + 1);
+    match text[body_start..].find("```") {
+        Some(i) => (body_start..body_start + i, body_start + i + 3),
+        None => (body_start..text.len(), text.len()),
+    }
+}
+
 /// Yield every ```` ``` ````-fenced code block in `text`. Tolerant of leading
 /// indentation on the fence, of stray punctuation around the tag, and of a
 /// missing closing fence at end of input.
 fn fenced_blocks(text: &str) -> Vec<FencedBlock<'_>> {
     let mut blocks = Vec::new();
-    let bytes = text.as_bytes();
     let mut search = 0;
 
     while let Some(rel) = text[search..].find("```") {
         let open = search + rel;
-        // Tag runs from after the fence to the end of that line.
-        let after_fence = open + 3;
-        let line_end = text[after_fence..]
-            .find('\n')
-            .map(|i| after_fence + i)
-            .unwrap_or(bytes.len());
-        let tag = fence_tag(&text[after_fence..line_end]);
-        let body_start = (line_end + 1).min(bytes.len());
-
-        // Body runs to the next closing fence, or to EOF if unterminated.
-        let (body_end, next) = match text[body_start..].find("```") {
-            Some(i) => (body_start + i, body_start + i + 3),
-            None => (bytes.len(), bytes.len()),
-        };
-
+        let (body, next) = fence_span(text, open);
         blocks.push(FencedBlock {
-            tag,
-            body: &text[body_start..body_end],
+            tag: fence_tag(&text[open + 3..body.start]),
+            body: &text[body],
         });
         search = next;
     }
@@ -527,6 +696,10 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
 
     /// JSON Schema for the tool's parameters.
+    ///
+    /// The agent checks each call against its `type`, `required`, `properties` and `items`
+    /// first. A call that does not fit gets an error result naming the field, without the
+    /// approval hook being asked or [`execute`](Self::execute) being run.
     fn parameters_schema(&self) -> serde_json::Value;
 
     /// Execute the tool with the given arguments.
@@ -535,6 +708,16 @@ pub trait Tool: Send + Sync {
     /// [`ToolOutput::pending`] to hand the model a placeholder now and deliver the
     /// result later through the agent's [`Inbox`](crate::Inbox).
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> CoreResult<ToolOutput>;
+
+    /// Whether calls to this tool may run at the same time as other calls of the same turn.
+    ///
+    /// Say `true` for a tool that only reads, such as a web request. Neighbouring calls whose
+    /// tools all say so then run together, up to eight at a time, and the calls around them
+    /// wait as before. They share one task, so they overlap while they await: one that
+    /// blocks the thread holds up the rest.
+    fn can_overlap(&self) -> bool {
+        false
+    }
 
     /// Return the full schema for system prompt injection.
     fn schema(&self) -> ToolSchema {
@@ -635,5 +818,78 @@ mod tests {
         let calls = parse_tool_calls(text);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "now");
+    }
+
+    fn names(text: &str) -> Vec<String> {
+        parse_tool_calls(text).into_iter().map(|c| c.name).collect()
+    }
+
+    fn call(name: &str) -> String {
+        format!("```tool_call\n{{\"name\": \"{name}\", \"arguments\": {{}}}}\n```")
+    }
+
+    #[test]
+    fn a_call_drafted_while_reasoning_is_not_made() {
+        let (draft, real) = (call("draft"), call("real"));
+        for (text, expected) in [
+            (format!("<think>{draft}</think>\nhi"), vec![]),
+            (format!("<think>{draft}</think>\n{real}"), vec!["real"]),
+            (
+                format!("<think>{draft}</think>{real}<think>{draft}</think>{real}"),
+                vec!["real", "real"],
+            ),
+            // cut off while reasoning
+            (format!("<think>\nI could run\n{draft}"), vec![]),
+            (format!("{real}\n<think>{draft}"), vec!["real"]),
+            // the opening tag was part of the prompt
+            (format!("{draft}\n</think>\nhi"), vec![]),
+            (format!("{draft}\n</think>\n{real}"), vec!["real"]),
+            // a draft whose own fence is left open
+            (
+                format!("<think>```tool_call\n{{</think>\n{real}"),
+                vec!["real"],
+            ),
+            // a second closing tag takes nothing back
+            (
+                format!("<think>{draft}</think>{real}</think>"),
+                vec!["real"],
+            ),
+            (
+                "<think>{\"name\": \"draft\", \"arguments\": {}}</think>".into(),
+                vec![],
+            ),
+            (
+                "<think>Go.</think>{\"name\": \"real\", \"arguments\": {}}".into(),
+                vec!["real"],
+            ),
+        ] {
+            assert_eq!(names(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn think_tags_in_an_argument_are_kept() {
+        for tags in ["<think>", "</think>", "<think>x</think>"] {
+            let call = |text: &str| {
+                format!("{{\"name\": \"write\", \"arguments\": {{\"text\": \"{text}\"}}}}")
+            };
+            let bare = call(&format!("{tags}hello"));
+            for (text, expected) in [
+                (
+                    format!("```tool_call\n{}\n```", call(tags)),
+                    tags.to_string(),
+                ),
+                (format!(" {bare}\n"), format!("{tags}hello")),
+                (
+                    format!("<think>Go.</think>\n{bare}"),
+                    format!("{tags}hello"),
+                ),
+                (format!("Go.</think>\n{bare}"), format!("{tags}hello")),
+            ] {
+                let calls = parse_tool_calls(&text);
+                assert_eq!(calls.len(), 1, "{text}");
+                assert_eq!(calls[0].arguments["text"], expected, "{text}");
+            }
+        }
     }
 }

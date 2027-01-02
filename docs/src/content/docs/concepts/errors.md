@@ -60,12 +60,13 @@ How to fix:
 Occurs when (HTTP backend):
 
 - The request never connected (connection refused, DNS failure, TLS handshake failure, or a timeout), reported as `"request to <url> failed: …"`.
-- The connection dropped mid-stream while reading tokens: `"stream read failed: …"`.
+- The connection dropped mid-stream while reading tokens, or the server went silent for longer than the timeout: `"stream read failed: …"`.
 
 How to fix:
 
 - Verify the server is running and reachable at `base_url`. Check the port, scheme (`http` vs `https`), firewall, and any proxy.
-- Raise `OpenAiConfig::with_timeout(...)` if a slow server is timing out.
+- Raise `OpenAiConfig::with_timeout(...)` if a slow server is timing out. It limits how long the server may stay silent, not the length of the whole reply.
+- Let the agent ask again with [`Agent::set_retry_policy`](../agent/#retrying-an-unreachable-backend).
 - Safe to retry or fail over to another endpoint: no response was received. Note that a mid-stream drop may mean the model already generated (and possibly billed) some tokens, even though you got nothing usable back.
 
 See the [HTTP backend](../backend/#distinguishing-failures) for how this split drives retry/failover policy.
@@ -98,7 +99,8 @@ During a run this arrives as an `AgentEvent::Error`, not a returned `Err`. When 
 
 Occurs when:
 
-- The model calls a tool name that has no match: `"unknown tool: <name>"`.
+- The model calls a tool name that has no match: `"unknown tool: <name>. Available tools: <registered names>"`. Names are listed in registration order.
+- A call's arguments do not fit the tool's schema: ``"invalid arguments for <name>: missing required `<field>`"``. See [Checked arguments](../tools/#checked-arguments).
 - A tool's own `execute` returned `Err(CoreError::Tool(...))`.
 
 How to fix:

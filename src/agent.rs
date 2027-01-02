@@ -1,5 +1,10 @@
+#[cfg(feature = "tools")]
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "tools")]
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "tools")]
 use async_trait::async_trait;
@@ -12,12 +17,13 @@ use crate::error::{CoreError, CoreResult};
 use crate::events::AgentEvent;
 use crate::inbox::{Inbound, Inbox};
 use crate::messages::{Message, Role, ToolCall};
+use crate::retry::RetryPolicy;
 use crate::template::{ChatMLTemplate, ChatTemplate};
 use crate::tools::{parse_tool_calls, ToolSchema};
 #[cfg(feature = "tools")]
 use crate::{
     messages::ToolResult,
-    tools::{Tool, ToolContext, ToolOutput},
+    tools::{check_arguments, Tool, ToolContext, ToolOutput},
 };
 
 /// Prefix marking an agent-generated conversation summary (see the `Summarize`
@@ -34,6 +40,17 @@ const SUMMARY_SYSTEM: &str = "You summarize conversations faithfully and concise
 /// conversation is picked up again.
 const INTERRUPTED: &str = "The run stopped before this call finished, so it has no result. \
      It may or may not have taken effect.";
+
+/// The result recorded for a call that had not started when the run was stopped.
+#[cfg(feature = "tools")]
+const SKIPPED: &str = "Not run: the run was stopped before this call started.";
+
+/// The most tool calls that run at the same time.
+#[cfg(feature = "tools")]
+const MAX_OVERLAPPING: usize = 8;
+
+/// How often a wait before a retry looks at the abort flag, which cannot be awaited.
+const ABORT_POLL: Duration = Duration::from_millis(50);
 
 /// Agent configuration.
 #[derive(Debug, Clone)]
@@ -92,6 +109,9 @@ pub enum ApprovalDecision {
 /// call in a multi-call turn - after parsing and immediately before execution.
 /// This is the point at which a host can sandbox, gate, or interactively confirm
 /// tool use (e.g. "the model wants to run `delete_file` - allow?").
+/// It is not asked about a call whose arguments do not fit the tool's schema.
+/// For calls that may overlap ([`Tool::can_overlap`]), it is asked about each
+/// of them, one at a time, before the first one starts.
 ///
 /// The hook receives the parsed call (name + arguments) exactly as the tool
 /// would. It is `async` and may block for as long as it needs - including
@@ -167,6 +187,7 @@ pub struct Agent {
     #[cfg(feature = "tools")]
     approval_hook: Option<Arc<dyn ApprovalHook>>,
     template: Arc<dyn ChatTemplate>,
+    retry: Option<RetryPolicy>,
     abort: Arc<AtomicBool>,
     /// The abort flag is a parent's, lent for a child run, and is not this agent's to clear.
     abort_lent: bool,
@@ -197,6 +218,7 @@ impl Agent {
             #[cfg(feature = "tools")]
             approval_hook: None,
             template,
+            retry: None,
             abort: Arc::new(AtomicBool::new(false)),
             abort_lent: false,
             inbox: Inbox::default(),
@@ -270,6 +292,18 @@ impl Agent {
         }
     }
 
+    /// Ask an unreachable backend again, as `policy` says, before a run gives up on it.
+    ///
+    /// Each retry is reported as an [`AgentEvent::Warning`]. An abort ends the wait for the
+    /// next one. Without a policy, which is the default, the first failure ends the run.
+    ///
+    /// The wait is Tokio's, so the runtime needs its time driver (`enable_time`).
+    /// `Runtime::new` and `#[tokio::main]` turn it on.
+    pub fn set_retry_policy(&mut self, policy: RetryPolicy) {
+        log::debug!("Agent retry policy: {policy:?}");
+        self.retry = Some(policy);
+    }
+
     /// Swap the chat template at runtime (e.g. after detecting the model family).
     pub fn set_template(&mut self, template: Arc<dyn ChatTemplate>) {
         log::debug!("Agent template updated: {}", template.name());
@@ -278,9 +312,24 @@ impl Agent {
 
     /// Register the tools the agent may invoke during a prompt.
     ///
+    /// When several tools share a name, only the first is kept and the others are
+    /// dropped with a `log::warn!` naming each dropped tool. Names are compared
+    /// exactly, and the remaining tools keep their original order.
+    ///
     /// Available only with the `tools` feature (enabled by default).
     #[cfg(feature = "tools")]
     pub fn set_tools(&mut self, tools: Vec<Box<dyn Tool>>) {
+        let mut names = std::collections::HashSet::new();
+        let tools: Vec<Box<dyn Tool>> = tools
+            .into_iter()
+            .filter(|t| {
+                let fresh = names.insert(t.name().to_string());
+                if !fresh {
+                    log::warn!("skipping duplicate tool '{}'", t.name());
+                }
+                fresh
+            })
+            .collect();
         log::debug!("Agent tools set: count={}", tools.len());
         self.tools = tools;
     }
@@ -297,11 +346,15 @@ impl Agent {
         self.approval_hook = Some(hook);
     }
 
-    /// Clear the conversation history.
+    /// Clear the conversation history and any queued items in the agent's inbox.
+    ///
+    /// Existing [`Inbox`] handles remain usable: items pushed after clearing are read
+    /// by the next run as usual.
     pub fn clear(&mut self) {
         let count = self.messages.len();
         self.messages.clear();
-        log::debug!("Agent conversation cleared: {count} messages removed");
+        self.inbox.clear();
+        log::debug!("Agent conversation cleared: {count} messages removed and inbox emptied");
     }
 
     /// Replace the entire conversation (e.g. when restoring a saved session).
@@ -326,8 +379,9 @@ impl Agent {
     /// Request cancellation of an in-flight run.
     ///
     /// The backend stops generating, tools see it through `ToolContext::is_aborted`,
-    /// and a child agent started with `ToolContext::run_child` stops too. A tool round that has started runs its remaining calls before the loop
-    /// stops.
+    /// and a child agent started with `ToolContext::run_child` stops too. Tool calls
+    /// that have not started are skipped: each gets an error result saying it was not
+    /// run, and the approval hook is not asked about it.
     pub fn abort(&self) {
         log::debug!("Agent abort requested");
         self.abort.store(true, Ordering::Relaxed);
@@ -675,7 +729,7 @@ impl Agent {
             }
             tx.send(AgentEvent::TurnStart).ok();
 
-            let gen = match self.generate_once(backend, tx).await {
+            let gen = match self.generate(backend, tx).await {
                 Ok(gen) => gen,
                 Err(CoreError::Aborted) => {
                     // Aborted mid-generation: record an (empty) assistant turn
@@ -831,6 +885,7 @@ impl Agent {
 
     /// Execute every tool call from one assistant turn, appending a tool-result
     /// message per call and emitting the matching events, then emit `TurnEnd`.
+    /// Neighbouring calls whose tools allow it run together, the others one by one.
     #[cfg(feature = "tools")]
     async fn run_tool_calls(
         &mut self,
@@ -840,75 +895,24 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> ToolRound {
         let mut tool_results: Vec<ToolResult> = Vec::new();
-        for call in tool_calls {
-            // Consult the approval hook (if installed) before touching the tool.
-            // A denial is turned into an error result the model can see and
-            // react to; it never aborts the loop.
-            let decision = match &self.approval_hook {
-                Some(hook) => hook.review(call).await,
-                None => ApprovalDecision::Approve,
-            };
+        let mut rest = tool_calls;
+        while !rest.is_empty() {
+            let overlapping = rest.iter().take_while(|c| self.can_overlap(c)).count();
+            let (group, later) = rest.split_at(overlapping.max(1));
+            rest = later;
 
-            let result = match decision {
-                ApprovalDecision::Deny { reason } => {
-                    log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
-                    tx.send(AgentEvent::ToolDenied {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        reason: reason.clone(),
-                    })
-                    .ok();
-                    ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: reason,
-                        is_error: true,
-                        pending: false,
-                    }
-                }
-                ApprovalDecision::Approve => {
-                    tx.send(AgentEvent::ToolExecStart {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        args: call.arguments.clone(),
-                    })
-                    .ok();
-
-                    let (content, is_error, pending) = match self.execute_tool(call, tx).await {
-                        Ok(out) => (out.content, false, out.pending),
-                        Err(e) => {
-                            log::warn!("Agent::prompt: tool '{}' failed: {e}", call.name);
-                            (e.to_string(), true, false)
-                        }
-                    };
-                    let result = ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content,
-                        is_error,
-                        pending,
-                    };
-
-                    tx.send(AgentEvent::ToolExecEnd {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        result: result.clone(),
-                    })
-                    .ok();
-                    result
-                }
-            };
-
-            let mut result_msg = Message::tool_result(
-                self.next_id(),
-                &call.id,
-                &call.name,
-                result.content.clone(),
-                result.is_error,
-            );
-            result_msg.tool_result = Some(result.clone());
-            self.record(result_msg, new_messages, tx);
-            tool_results.push(result);
+            for result in self.run_group(group, tx).await {
+                let mut result_msg = Message::tool_result(
+                    self.next_id(),
+                    &result.tool_call_id,
+                    &result.tool_name,
+                    result.content.clone(),
+                    result.is_error,
+                );
+                result_msg.tool_result = Some(result.clone());
+                self.record(result_msg, new_messages, tx);
+                tool_results.push(result);
+            }
         }
 
         let pending = tool_results.iter().any(|r| r.pending);
@@ -922,6 +926,114 @@ impl Agent {
             aborted: self.abort.load(Ordering::Relaxed),
             pending,
         }
+    }
+
+    /// Whether a call's [`Tool`] lets it run beside other calls.
+    #[cfg(feature = "tools")]
+    fn can_overlap(&self, call: &ToolCall) -> bool {
+        self.tools
+            .iter()
+            .any(|t| t.name() == call.name && t.can_overlap())
+    }
+
+    /// Review `calls` one by one, then run them together. Answers their results in call
+    /// order.
+    #[cfg(feature = "tools")]
+    async fn run_group(
+        &self,
+        calls: &[ToolCall],
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Vec<ToolResult> {
+        let mut runs = Vec::with_capacity(calls.len());
+        for call in calls {
+            let review = self.review_call(call, tx).await;
+            runs.push(self.run_call(call, review, tx));
+        }
+        join_in_order(runs, MAX_OVERLAPPING).await
+    }
+
+    /// Check a call and consult the approval hook (if installed) before touching the tool.
+    ///
+    /// The hook is not asked about a call whose arguments do not fit the schema. A denial
+    /// is turned into an error result the model can see and react to; it never aborts the
+    /// loop. Once the run is stopped, nobody is asked any more.
+    #[cfg(feature = "tools")]
+    async fn review_call(&self, call: &ToolCall, tx: &mpsc::UnboundedSender<AgentEvent>) -> Review {
+        if let Err(e) = self.check_call(call) {
+            return Review::Invalid(e);
+        }
+        let Some(hook) = &self.approval_hook else {
+            return Review::Run;
+        };
+        if self.abort.load(Ordering::Relaxed) {
+            return Review::Run; // `run_call` skips it
+        }
+        match hook.review(call).await {
+            ApprovalDecision::Approve => Review::Run,
+            ApprovalDecision::Deny { reason } => {
+                log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
+                tx.send(AgentEvent::ToolDenied {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    reason: reason.clone(),
+                })
+                .ok();
+                Review::Denied(reason)
+            }
+        }
+    }
+
+    /// Run one reviewed call, unless the run was stopped before it starts.
+    #[cfg(feature = "tools")]
+    async fn run_call(
+        &self,
+        call: &ToolCall,
+        review: Review,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> ToolResult {
+        let result = |content, is_error, pending| ToolResult {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            content,
+            is_error,
+            pending,
+        };
+        let invalid = match review {
+            Review::Denied(reason) => return result(reason, true, false),
+            _ if self.abort.load(Ordering::Relaxed) => {
+                log::info!("Agent::prompt: tool '{}' skipped: run stopped", call.name);
+                return result(SKIPPED.into(), true, false);
+            }
+            Review::Invalid(e) => Some(e),
+            Review::Run => None,
+        };
+
+        tx.send(AgentEvent::ToolExecStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        })
+        .ok();
+
+        let outcome = match invalid {
+            None => self.execute_tool(call, tx).await,
+            Some(e) => Err(e),
+        };
+        let result = match outcome {
+            Ok(out) => result(out.content, false, out.pending),
+            Err(e) => {
+                log::warn!("Agent::prompt: tool '{}' failed: {e}", call.name);
+                result(e.to_string(), true, false)
+            }
+        };
+
+        tx.send(AgentEvent::ToolExecEnd {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            result: result.clone(),
+        })
+        .ok();
+        result
     }
 
     /// Convenience wrapper over [`prompt`](Agent::prompt) that creates the event
@@ -1019,16 +1131,65 @@ impl Agent {
         reply.ok_or_else(|| CoreError::Agent("The agent produced no reply".into()))
     }
 
+    /// Run a generation, and run it again while the [`RetryPolicy`] allows that.
+    async fn generate(
+        &self,
+        backend: &Backend,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> CoreResult<GenerationResult> {
+        let mut failed = 0;
+        loop {
+            let streamed = Arc::new(AtomicBool::new(false));
+            let error = match self.generate_once(backend, tx, streamed.clone()).await {
+                Err(error @ CoreError::BackendUnreachable(_)) => error,
+                done => return done,
+            };
+            failed += 1;
+            let wait = self.retry.as_ref().and_then(|p| p.wait_after(failed));
+            let Some(wait) = wait.filter(|_| {
+                !streamed.load(Ordering::Relaxed) && !self.abort.load(Ordering::Relaxed)
+            }) else {
+                return Err(error);
+            };
+
+            log::warn!("Agent: {error}, trying again in {wait:?}");
+            tx.send(AgentEvent::Warning {
+                message: format!(
+                    "{error}. Trying again in {:.1} s (retry {failed})",
+                    wait.as_secs_f64()
+                ),
+            })
+            .ok();
+            self.wait_unless_aborted(wait).await?;
+        }
+    }
+
+    async fn wait_unless_aborted(&self, wait: Duration) -> CoreResult<()> {
+        let start = Instant::now();
+        loop {
+            if self.abort.load(Ordering::Relaxed) {
+                return Err(CoreError::Aborted);
+            }
+            let left = wait.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            tokio::time::sleep(left.min(ABORT_POLL)).await;
+        }
+    }
+
     /// Run a single LLM generation over the current conversation.
     ///
     /// Prepares context (prune + template) and calls the backend on a blocking
     /// thread, streaming `MessageDelta` tokens and emitting `ContextBudget`.
     /// Returns the completed [`GenerationResult`], or a `CoreError` (context
     /// overflow, backend-not-ready, `Aborted`, or a generation failure).
+    /// Sets `streamed` with the first token.
     async fn generate_once(
         &self,
         backend: &Backend,
         tx: &mpsc::UnboundedSender<AgentEvent>,
+        streamed: Arc<AtomicBool>,
     ) -> CoreResult<GenerationResult> {
         let messages = self.messages.clone();
         let system_prompt = self.config.system_prompt.clone();
@@ -1042,6 +1203,7 @@ impl Agent {
         let budget_tx = tx.clone();
 
         let on_token: TokenCallback = Box::new(move |token, count, tps| {
+            streamed.store(true, Ordering::Relaxed);
             token_tx
                 .send(AgentEvent::MessageDelta {
                     delta: token.to_string(),
@@ -1136,6 +1298,18 @@ impl Agent {
         }
     }
 
+    /// Check a call's arguments against the schema of its [`Tool`].
+    ///
+    /// A call to an unknown tool passes: [`execute_tool`](Self::execute_tool) answers it.
+    #[cfg(feature = "tools")]
+    fn check_call(&self, call: &ToolCall) -> CoreResult<()> {
+        let Some(tool) = self.tools.iter().find(|t| t.name() == call.name) else {
+            return Ok(());
+        };
+        check_arguments(&tool.parameters_schema(), &call.arguments)
+            .map_err(|e| CoreError::Tool(format!("invalid arguments for {}: {e}", call.name)))
+    }
+
     /// Dispatch one parsed tool call to its registered [`Tool`].
     ///
     /// Returns `CoreError::Tool` when no tool matches the requested name.
@@ -1146,7 +1320,16 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> CoreResult<ToolOutput> {
         let Some(tool) = self.tools.iter().find(|t| t.name() == call.name) else {
-            return Err(CoreError::Tool(format!("unknown tool: {}", call.name)));
+            let available = self
+                .tools
+                .iter()
+                .map(|t| t.name())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(CoreError::Tool(format!(
+                "unknown tool: {}. Available tools: {}",
+                call.name, available
+            )));
         };
 
         let ctx = ToolContext::new(&call.id, &call.name, self.abort.clone(), tx.clone());
@@ -1298,6 +1481,42 @@ struct ToolRound {
     aborted: bool,
     /// At least one call answered with a pending output.
     pending: bool,
+}
+
+/// What came of a tool call before it ran.
+#[cfg(feature = "tools")]
+enum Review {
+    Run,
+    /// The arguments do not fit the tool's schema.
+    Invalid(CoreError),
+    /// The approval hook refused, with its reason.
+    Denied(String),
+}
+
+/// Drive `runs` together, at most `limit` at a time and started in order. Answers their
+/// outputs in the same order.
+#[cfg(feature = "tools")]
+async fn join_in_order<F: Future>(runs: Vec<F>, limit: usize) -> Vec<F::Output> {
+    let mut runs: Vec<_> = runs.into_iter().map(|run| (Box::pin(run), None)).collect();
+    poll_fn(|cx| {
+        let mut running = 0;
+        for (run, output) in runs.iter_mut().filter(|(_, output)| output.is_none()) {
+            if running == limit {
+                break;
+            }
+            match run.as_mut().poll(cx) {
+                Poll::Ready(value) => *output = Some(value),
+                Poll::Pending => running += 1,
+            }
+        }
+        if running == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    runs.into_iter().filter_map(|(_, output)| output).collect()
 }
 
 /// What a summarization pass would fold away and what it would ask for, worked out without

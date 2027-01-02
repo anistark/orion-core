@@ -80,6 +80,8 @@ consumer.await?;
 
 > For a real over-the-wire backend, enable the `http-backend` feature and use the supported [`OpenAiHttpBackend`](src/backends.rs), a streaming OpenAI-compatible `/v1/chat/completions` client that works against OpenAI, llama.cpp `llama-server`, vLLM, LM Studio, and Ollama by changing only the base URL. [`examples/openai_backend.rs`](examples/openai_backend.rs) drives it end to end. Run with `cargo run --example openai_backend --features http-backend`.
 
+> To persist and restore a conversation, run `cargo run --example save_and_resume` for a self-contained example using a mock backend.
+
 ## Modules
 
 ### `agent`: The Orchestrator
@@ -209,7 +211,7 @@ let backend: Arc<dyn LlmBackend> = Arc::new(OpenAiHttpBackend::new(config).unwra
 // agent.prompt("Hello", backend, tx).await?;
 ```
 
-Tokens stream through `on_token` as they arrive. The `GenerationResult` carries the real token counts from the response's `usage` block. Transport failures surface as `CoreError::BackendUnreachable` (no response: safe to retry or fail over), while an endpoint that answers with an error status surfaces as `CoreError::Backend`. It pulls in a blocking HTTP client, so it's off by default.
+Tokens stream through `on_token` as they arrive. The `GenerationResult` carries the real token counts from the response's `usage` block. Transport failures surface as `CoreError::BackendUnreachable` (no response: safe to retry or fail over), while an endpoint that answers with an error status surfaces as `CoreError::Backend`. `agent.set_retry_policy(RetryPolicy::new(3))` lets the agent retry the first kind. The backend pulls in a blocking HTTP client, so it's off by default.
 
 `OpenAiHttpBackend` implements both traits, and which one you hand the agent decides what goes over the wire:
 
@@ -368,6 +370,8 @@ Every template also implements the per-message and per-system formatting hooks t
 
 ### `tools`: Give the Model Abilities
 
+Run `cargo run --example tools` to see a no-network tool and approval hook in action.
+
 `Agent::prompt` drives the full cycle automatically: it injects your tool schemas into the system prompt, parses the model's tool calls out of its reply, runs the matching tool, appends the result to the conversation, and loops back to the model until it returns a tool-free answer (bounded by `AgentConfig::max_tool_iterations`, default 8). Each step emits `ToolExecStart` / `ToolExecUpdate` / `ToolExecEnd` events.
 
 **Tool-call convention.** Templates advertise (and [`parse_tool_calls`] reads) a fenced JSON block:
@@ -378,9 +382,9 @@ Every template also implements the per-message and per-system formatting hooks t
 ```
 ````
 
-A JSON array invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments` also count, so smaller models still trigger tools when they drift from the exact format. Register tools with `agent.set_tools(vec![Box::new(MyTool)])`. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
+A JSON array invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments` also count, so smaller models still trigger tools when they drift from the exact format. Register tools with `agent.set_tools(vec![Box::new(MyTool)])`. A call inside `<think>...</think>` is a draft and never runs, also when the block is not closed or its opening tag was part of the prompt. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
 
-Define tools the model can call. Each tool has a name, description, JSON Schema for parameters, and an async `execute` function. `execute` is handed a `ToolContext` for the call: its id, the run's stop flag (`ctx.is_aborted()`), `ctx.update(..)` for progress, and `ctx.run_child(..)` for running another agent (see [Long-running work](#long-running-work)).
+Define tools the model can call. Each tool has a name, description, JSON Schema for parameters, and an async `execute` function. `execute` is handed a `ToolContext` for the call: its id, the run's stop flag (`ctx.is_aborted()`), `ctx.update(..)` for progress, and `ctx.run_child(..)` for running another agent (see [Long-running work](#long-running-work)). A call that misses a `required` field or gives one the wrong `type` does not run: the model gets an error result naming the field. A tool that only reads can return `true` from `can_overlap`: neighbouring calls of such tools run at the same time, up to eight, and their results are recorded in call order.
 
 ```rust
 use orion_core::{CoreResult, Tool, ToolContext, ToolOutput};

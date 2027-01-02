@@ -42,6 +42,11 @@ impl LlmBackend for LlamaCppBackend {
         // Whether a model is loaded and ready for inference.
         todo!()
     }
+
+    fn model_name(&self) -> Option<&str> {
+        // Optional name of the model this backend serves. Defaults to None.
+        None
+    }
 }
 ```
 
@@ -50,6 +55,7 @@ impl LlmBackend for LlamaCppBackend {
 - **`generate`** runs inference. The `prompt` is already fully formatted (the chat template and any tool schemas have been applied). Sample tokens, calling `on_token(text, count, tokens_per_sec)` for each one so they stream upward as `MessageDelta` events. Check `abort` each token to support cancellation. Return a `GenerationResult` with the final stats.
 - **`tokenize_count`** counts tokens in a string *without* running inference. The [context pipeline](../context/) uses it to manage the token budget.
 - **`is_ready`** reports whether a model is loaded and ready.
+- **`model_name`** returns the configured model name as `Option<&str>` (defaults to `None`).
 
 ## No async required
 
@@ -87,7 +93,7 @@ let backend: Arc<dyn ChatBackend> = Arc::new(HostedApi);
 let reply = agent.send("Hello", backend).await?;
 ```
 
-`chat` is async, since the work is I/O rather than compute. `tokenize_count` and `is_ready` have defaults: a four-characters-a-token estimate (a hosted API has no cheap tokenizer, and real counts come back in the `GenerationResult`) and `true`.
+`chat` is async, since the work is I/O rather than compute. `tokenize_count`, `is_ready`, and `model_name` have defaults: a four-characters-a-token estimate (a hosted API has no cheap tokenizer, and real counts come back in the `GenerationResult`), `true`, and `None`.
 
 `agent.prompt`, `agent.resume` and `agent.send` all take either kind: an `Arc<dyn LlmBackend>` and an `Arc<dyn ChatBackend>` both convert into the `Backend` enum.
 
@@ -121,7 +127,9 @@ let backend: Arc<dyn LlmBackend> = Arc::new(OpenAiHttpBackend::new(config).unwra
 // agent.prompt("Hello", backend, tx).await?;
 ```
 
-Tokens stream through `on_token` as they arrive, and the returned `GenerationResult` carries the **real** token counts from the response's `usage` block (not an estimate). The abort flag is honored between chunks. Because `generate` is synchronous, the backend blocks on I/O. The agent loop already drives it on a blocking thread, so no extra work is needed.
+Tokens stream through `on_token` as they arrive, and the returned `GenerationResult` carries the **real** token counts from the response's `usage` block (not an estimate). An abort takes effect promptly, even while the server is silent. Because `generate` is synchronous, the backend blocks on I/O. The agent loop already drives it on a blocking thread, so no extra work is needed.
+
+`OpenAiConfig::with_timeout(...)` sets how long the server may stay silent, 120 seconds by default: before the response starts, and then between two reads of it. A long reply that keeps arriving is never cut off. Raise it for a slow local server that needs longer to process a long prompt.
 
 ### Choosing the endpoint
 
@@ -132,6 +140,6 @@ Tokens stream through `on_token` as they arrive, and the returned `GenerationRes
 
 ### Distinguishing failures
 
-Transport failures (a refused connection, DNS failure, timeout, or a dropped connection mid-stream) surface as [`CoreError::BackendUnreachable`](../errors/): no response arrived, so the request may be safe to retry or fail over. An endpoint that answers with an error status surfaces as `CoreError::Backend` instead. Your host decides the retry/failover policy. The backend just reports which happened.
+Transport failures (a refused connection, DNS failure, timeout, or a dropped connection mid-stream) surface as [`CoreError::BackendUnreachable`](../errors/): no response arrived, so the request may be safe to retry or fail over. An endpoint that answers with an error status surfaces as `CoreError::Backend` instead. Your host decides the retry/failover policy, and [`Agent::set_retry_policy`](../agent/#retrying-an-unreachable-backend) retries the unreachable case for it. The backend just reports which happened.
 
 The [`openai_backend` example](../../reference/examples/) drives this backend end to end and is the best reference for wiring it up.

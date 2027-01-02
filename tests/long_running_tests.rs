@@ -572,3 +572,24 @@ async fn a_detached_context_runs_a_tool_on_its_own() {
     assert!(out.pending);
     assert_eq!(out.content, "Started job call-1.");
 }
+
+#[tokio::test]
+async fn clear_empties_inbox_and_keeps_handles_working() {
+    let mut agent = Agent::new(AgentConfig::default());
+    let inbox: Inbox = agent.inbox();
+    let backend = Arc::new(ScriptedBackend::new(vec!["first", "second"]));
+
+    inbox.push("before clear");
+    assert_eq!(inbox.len(), 1);
+
+    agent.clear();
+    assert!(inbox.is_empty());
+
+    let _ = prompt(&mut agent, &backend, "after clear").await;
+    assert!(!backend.last_prompt().contains("before clear"));
+
+    inbox.push("after clear inbox");
+    assert_eq!(inbox.len(), 1);
+    let _ = prompt(&mut agent, &backend, "follow up").await;
+    assert!(backend.last_prompt().contains("after clear inbox"));
+}

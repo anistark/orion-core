@@ -3,7 +3,7 @@ title: Examples
 description: The runnable examples shipped in the repository.
 ---
 
-The repository ships two runnable examples that exercise the full agent loop.
+The repository ships runnable examples that exercise the full agent loop.
 
 ## `mock_backend`
 
@@ -14,6 +14,14 @@ cargo run --example mock_backend
 ```
 
 Start here to understand the shape of an [`LlmBackend`](../../concepts/backend/) implementation and how [events](../../concepts/events/) flow.
+
+## `tools`
+
+Exercise the automatic tool loop and a host approval hook. The scripted backend asks to uppercase two strings: one is approved and executed, while the other returns a denial that the model can react to. The example prints the execution, result and denial events, and the final assistant reply. It runs without a model or network.
+
+```sh
+cargo run --example tools
+```
 
 ## `openai_backend`
 
@@ -41,6 +49,14 @@ The backend lives behind the `http-backend` feature so its HTTP dependencies don
 Optional features like `http-backend` may require a newer toolchain than the crate's MSRV (Rust 1.95), which covers only the default feature set.
 :::
 
+## `save_and_resume`
+
+Save the conversation to JSON, restore it into a new agent, and use `needs_reply` and `resume` to answer a saved user message without appending it again. Uses a mock backend and a temporary file, with no model or network needed.
+
+```sh
+cargo run --example save_and_resume
+```
+
 ## Browse the source
 
-Both examples live in the [`examples/` directory](https://github.com/anistark/orion-core/tree/main/examples) on GitHub.
+The examples live in the [`examples/` directory](https://github.com/anistark/orion-core/tree/main/examples) on GitHub.

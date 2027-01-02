@@ -46,7 +46,7 @@ plugins = ["skills", "dep:reqwest"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["sync", "rt"] }
+tokio = { version = "1", features = ["sync", "rt", "time"] }
 log = "0.4"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
@@ -74,6 +74,10 @@ criterion = "0.7"
 [[example]]
 name = "openai_backend"
 required-features = ["http-backend"]
+
+[[example]]
+name = "tools"
+required-features = ["tools"]
 
 [[bench]]
 name = "context_bench"
