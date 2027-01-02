@@ -69,7 +69,8 @@ Pending results, the inbox and child agents add three more events: `ToolResolved
 | `TurnEnd` | LLM call + tools done | Assistant message, tool results |
 | `MessageStart` | A user or tool-result message added (an assistant message streams as `MessageDelta` instead) | Full message |
 | `MessageDelta` | Each streamed token | `delta`, `tokens_generated`, `tokens_per_sec` |
-| `GenerationStats` | Each completed LLM generation | `tokens_generated`, `prompt_tokens`, timing |
+| `GenerationStats` | Each completed ordinary LLM generation | `tokens_generated`, `prompt_tokens`, timing |
+| `SummarizationStats` | Each successful summary fold | Same statistics, `messages_summarized` |
 | `MessageEnd` | Message complete | Full message |
 | `ToolExecStart` | Tool begins running | Tool name, args |
 | `ToolExecUpdate` | Tool streams progress | Partial output |
@@ -84,7 +85,9 @@ Pending results, the inbox and child agents add three more events: `ToolResolved
 
 ## Metering usage with `GenerationStats`
 
-Exactly one `GenerationStats` is emitted per completed LLM generation within a run (`prompt()` or `resume()`), always before that turn's `MessageEnd` and before the closing `AgentEnd`. When tools fire, a single run spans several generations, so **summing** the `tokens_generated` / `prompt_tokens` across every `GenerationStats` in a run yields the exact per-run totals, with no gaps and no double counting. This contract is pinned by tests, so cost dashboards and quotas can rely on it. (A generation that aborts or errors before completing produces no result and so emits no `GenerationStats`.)
+Exactly one `GenerationStats` is emitted per completed ordinary LLM generation within a run (`prompt()` or `resume()`), always before that turn's `MessageEnd` and before the closing `AgentEnd`. When tools fire, a single run spans several ordinary generations, so **summing** the `tokens_generated` / `prompt_tokens` across every `GenerationStats` in a run yields the totals for those completed iterations, with no gaps and no double counting. This contract is pinned by tests. (A generation that aborts or errors before completing produces no result and so emits no `GenerationStats`.)
+
+The `GenerationStats` guarantee covers ordinary LLM iterations, not internal summarization. A successful summarization that folds earlier messages emits one separate `SummarizationStats` with the same timing and token fields and `messages_summarized`. To include successful summarization usage, sum both event types. If no summary was folded, no `SummarizationStats` is emitted.
 
 ## Match with a wildcard arm
 

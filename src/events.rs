@@ -82,6 +82,26 @@ pub enum AgentEvent {
         generation_time_ms: f64,
     },
 
+    /// Timing and token statistics for a completed summarization pass that folded messages.
+    ///
+    /// Emitted once per successful fold, separately from [`AgentEvent::GenerationStats`].
+    /// Hosts metering successful summarizations can include these tokens in addition to
+    /// ordinary turn statistics. No event is emitted when no summary was folded.
+    SummarizationStats {
+        /// Earlier messages folded into the summary.
+        messages_summarized: usize,
+        /// Tokens generated in the summary.
+        tokens_generated: u32,
+        /// Tokens in the summarization request.
+        prompt_tokens: u32,
+        /// Average generation speed in tokens per second.
+        tokens_per_sec: f64,
+        /// Time to the first emitted token, in milliseconds.
+        time_to_first_token_ms: f64,
+        /// Total generation time, in milliseconds.
+        generation_time_ms: f64,
+    },
+
     /// A tool execution started.
     ToolExecStart {
         /// Id of the tool call being executed.
