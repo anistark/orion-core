@@ -32,6 +32,7 @@ pub(crate) enum Inbound {
 /// `ToolOutput::pending` (feature `tools`). Nothing in an inbox is lost when a run
 /// ends: whatever arrives after the last read waits for the next run, which a host
 /// starts with [`resume`](crate::Agent::resume) when there is no user text.
+/// [`Agent::clear`](crate::Agent::clear) empties the inbox along with the conversation.
 ///
 /// ```
 /// use orion_core::{Agent, AgentConfig};
@@ -90,6 +91,11 @@ impl Inbox {
     /// Take everything waiting, oldest first.
     pub(crate) fn take(&self) -> Vec<Inbound> {
         self.queue().drain(..).collect()
+    }
+
+    /// Discard everything waiting without breaking existing handles.
+    pub(crate) fn clear(&self) {
+        self.queue().clear();
     }
 
     fn queue(&self) -> MutexGuard<'_, VecDeque<Inbound>> {
