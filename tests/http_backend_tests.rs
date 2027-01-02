@@ -447,3 +447,41 @@ fn an_abort_hangs_up_on_a_server_that_only_sends_comments() {
     assert!(matches!(result, Err(CoreError::Aborted)), "got {result:?}");
     server.join().expect("the connection was closed");
 }
+
+#[test]
+fn openai_backend_reports_model_name_and_default_is_none() {
+    use orion_core::{Backend, GenerationResult, TokenCallback};
+
+    let config = OpenAiConfig::new("http://127.0.0.1:0/v1", "my-model-1");
+    let backend = Arc::new(OpenAiHttpBackend::new(config).expect("build backend"));
+
+    assert_eq!(LlmBackend::model_name(backend.as_ref()), Some("my-model-1"));
+    let as_prompt: Backend = (backend.clone() as Arc<dyn LlmBackend>).into();
+    assert_eq!(as_prompt.model_name(), Some("my-model-1"));
+
+    #[cfg(feature = "chat-backend")]
+    {
+        use orion_core::ChatBackend;
+        assert_eq!(ChatBackend::model_name(backend.as_ref()), Some("my-model-1"));
+        let as_chat: Backend = (backend as Arc<dyn ChatBackend>).into();
+        assert_eq!(as_chat.model_name(), Some("my-model-1"));
+    }
+
+    struct Unnamed;
+    impl LlmBackend for Unnamed {
+        fn generate(
+            &self,
+            _prompt: &str,
+            _params: &InferenceParams,
+            _abort: Arc<AtomicBool>,
+            _on_token: TokenCallback,
+        ) -> orion_core::CoreResult<GenerationResult> {
+            unimplemented!()
+        }
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+    let unnamed: Backend = (Arc::new(Unnamed) as Arc<dyn LlmBackend>).into();
+    assert_eq!(unnamed.model_name(), None);
+}
