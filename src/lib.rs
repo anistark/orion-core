@@ -54,6 +54,7 @@
 //!             tokens_per_sec: 10.0,
 //!             time_to_first_token_ms: 1.0,
 //!             generation_time_ms: 1.0,
+//!             stop_reason: None,
 //!         })
 //!     }
 //!     fn tokenize_count(&self, text: &str) -> CoreResult<u32> {
@@ -126,7 +127,8 @@ pub use agent::{ApprovalDecision, ApprovalHook};
 #[cfg(feature = "chat-backend")]
 pub use backend::ChatBackend;
 pub use backend::{
-    estimate_tokens, Backend, GenerationResult, InferenceParams, LlmBackend, TokenCallback,
+    estimate_tokens, Backend, GenerationResult, InferenceParams, LlmBackend, StopReason,
+    TokenCallback,
 };
 #[cfg(feature = "http-backend")]
 pub use backends::{OpenAiConfig, OpenAiEndpoint, OpenAiHttpBackend};

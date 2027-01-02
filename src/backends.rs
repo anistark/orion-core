@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "chat-backend")]
 use crate::backend::ChatBackend;
-use crate::backend::{GenerationResult, InferenceParams, LlmBackend, TokenCallback};
+use crate::backend::{GenerationResult, InferenceParams, LlmBackend, StopReason, TokenCallback};
 use crate::error::{CoreError, CoreResult};
 #[cfg(feature = "chat-backend")]
 use crate::messages::{Message, Role};
@@ -243,11 +243,13 @@ impl LlmBackend for OpenAiHttpBackend {
         let mut streamed: u32 = 0;
         let mut usage_prompt: Option<u32> = None;
         let mut usage_completion: Option<u32> = None;
+        let mut stop_reason: Option<StopReason> = None;
 
         loop {
             let piece = next_event(&events, &abort)?;
             usage_prompt = piece.prompt_tokens.or(usage_prompt);
             usage_completion = piece.completion_tokens.or(usage_completion);
+            stop_reason = piece.stop_reason.or(stop_reason);
 
             if piece.done {
                 break;
@@ -274,6 +276,7 @@ impl LlmBackend for OpenAiHttpBackend {
             tokens_per_sec: tokens_generated as f64 / (gen_ms / 1000.0).max(1e-6),
             time_to_first_token_ms: ttft_ms,
             generation_time_ms: gen_ms,
+            stop_reason,
         })
     }
 
@@ -377,6 +380,7 @@ struct Piece {
     text: Option<String>,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    stop_reason: Option<StopReason>,
     /// The `[DONE]` sentinel, after which nothing else is coming.
     done: bool,
 }
@@ -416,11 +420,19 @@ fn read_event(data: &str, endpoint: OpenAiEndpoint) -> Piece {
         OpenAiEndpoint::Chat => chunk["choices"][0]["delta"]["content"].as_str(),
         OpenAiEndpoint::Completions => chunk["choices"][0]["text"].as_str(),
     };
+    let stop_reason = chunk["choices"][0]["finish_reason"]
+        .as_str()
+        .map(|reason| match reason {
+            "stop" => StopReason::Stop,
+            "length" => StopReason::Length,
+            other => StopReason::Other(other.to_string()),
+        });
 
     Piece {
         text: text.filter(|piece| !piece.is_empty()).map(str::to_string),
         prompt_tokens: count("prompt_tokens"),
         completion_tokens: count("completion_tokens"),
+        stop_reason,
         done: false,
     }
 }
@@ -511,6 +523,7 @@ impl ChatBackend for OpenAiHttpBackend {
         let mut streamed: u32 = 0;
         let mut usage_prompt: Option<u32> = None;
         let mut usage_completion: Option<u32> = None;
+        let mut stop_reason: Option<StopReason> = None;
         // A read can split a UTF-8 character. Decode only complete SSE lines.
         let mut pending = Vec::new();
         let mut finished = false;
@@ -537,6 +550,7 @@ impl ChatBackend for OpenAiHttpBackend {
 
                 usage_prompt = piece.prompt_tokens.or(usage_prompt);
                 usage_completion = piece.completion_tokens.or(usage_completion);
+                stop_reason = piece.stop_reason.or(stop_reason);
 
                 if piece.done {
                     finished = true;
@@ -564,6 +578,7 @@ impl ChatBackend for OpenAiHttpBackend {
             tokens_per_sec: tokens_generated as f64 / (gen_ms / 1000.0).max(1e-6),
             time_to_first_token_ms: ttft_ms,
             generation_time_ms: gen_ms,
+            stop_reason,
         })
     }
 

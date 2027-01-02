@@ -1055,7 +1055,7 @@ impl Agent {
     /// #         on_token("Hi!", 1, 10.0);
     /// #         Ok(GenerationResult { text: "Hi!".into(), tokens_generated: 1,
     /// #             prompt_tokens: 0, tokens_per_sec: 10.0,
-    /// #             time_to_first_token_ms: 1.0, generation_time_ms: 1.0 })
+    /// #             time_to_first_token_ms: 1.0, generation_time_ms: 1.0, stop_reason: None })
     /// #     }
     /// #     fn tokenize_count(&self, t: &str) -> CoreResult<u32> {
     /// #         Ok(t.split_whitespace().count() as u32) }

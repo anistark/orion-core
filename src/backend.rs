@@ -36,6 +36,18 @@ impl Default for InferenceParams {
     }
 }
 
+/// Why a backend stopped generating.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopReason {
+    /// Generation finished normally (`finish_reason: "stop"`).
+    Stop,
+    /// Generation hit the token limit (`finish_reason: "length"`).
+    Length,
+    /// Any other stop reason reported by the backend.
+    Other(String),
+}
+
 /// Result of a completed generation.
 #[derive(Debug, Clone)]
 pub struct GenerationResult {
@@ -51,6 +63,8 @@ pub struct GenerationResult {
     pub time_to_first_token_ms: f64,
     /// Total generation time, in milliseconds.
     pub generation_time_ms: f64,
+    /// Why generation stopped, or `None` if the backend did not report a reason.
+    pub stop_reason: Option<StopReason>,
 }
 
 /// Trait for LLM backends (llama.cpp, MLX, cloud APIs, etc.).
@@ -176,7 +190,8 @@ pub fn estimate_tokens(text: &str) -> u32 {
 ///         // and return the usage the response reports.
 /// #       on_token("Hi!", 1, 1.0);
 /// #       Ok(GenerationResult { text: "Hi!".into(), tokens_generated: 1, prompt_tokens: 0,
-/// #           tokens_per_sec: 1.0, time_to_first_token_ms: 1.0, generation_time_ms: 1.0 })
+/// #           tokens_per_sec: 1.0, time_to_first_token_ms: 1.0, generation_time_ms: 1.0,
+/// #           stop_reason: None })
 ///     }
 /// }
 ///
