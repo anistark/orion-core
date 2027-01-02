@@ -19,7 +19,7 @@ use crate::tools::{parse_tool_calls, ToolSchema};
 #[cfg(feature = "tools")]
 use crate::{
     messages::ToolResult,
-    tools::{Tool, ToolContext, ToolOutput},
+    tools::{check_arguments, Tool, ToolContext, ToolOutput},
 };
 
 /// Prefix marking an agent-generated conversation summary (see the `Summarize`
@@ -101,6 +101,7 @@ pub enum ApprovalDecision {
 /// call in a multi-call turn - after parsing and immediately before execution.
 /// This is the point at which a host can sandbox, gate, or interactively confirm
 /// tool use (e.g. "the model wants to run `delete_file` - allow?").
+/// It is not asked about a call whose arguments do not fit the tool's schema.
 ///
 /// The hook receives the parsed call (name + arguments) exactly as the tool
 /// would. It is `async` and may block for as long as it needs - including
@@ -880,7 +881,10 @@ impl Agent {
     ) -> ToolRound {
         let mut tool_results: Vec<ToolResult> = Vec::new();
         for call in tool_calls {
+            let checked = self.check_call(call);
+
             // Consult the approval hook (if installed) before touching the tool.
+            // It is not asked about a call whose arguments do not fit the schema.
             // A denial is turned into an error result the model can see and
             // react to; it never aborts the loop. Once the run is stopped, nobody
             // is asked any more.
@@ -888,8 +892,8 @@ impl Agent {
                 None
             } else {
                 Some(match &self.approval_hook {
-                    Some(hook) => hook.review(call).await,
-                    None => ApprovalDecision::Approve,
+                    Some(hook) if checked.is_ok() => hook.review(call).await,
+                    _ => ApprovalDecision::Approve,
                 })
             };
 
@@ -919,7 +923,11 @@ impl Agent {
                     })
                     .ok();
 
-                    let (content, is_error, pending) = match self.execute_tool(call, tx).await {
+                    let outcome = match checked {
+                        Ok(()) => self.execute_tool(call, tx).await,
+                        Err(e) => Err(e),
+                    };
+                    let (content, is_error, pending) = match outcome {
                         Ok(out) => (out.content, false, out.pending),
                         Err(e) => {
                             log::warn!("Agent::prompt: tool '{}' failed: {e}", call.name);
@@ -1239,6 +1247,18 @@ impl Agent {
                     .await
             }
         }
+    }
+
+    /// Check a call's arguments against the schema of its [`Tool`].
+    ///
+    /// A call to an unknown tool passes: [`execute_tool`](Self::execute_tool) answers it.
+    #[cfg(feature = "tools")]
+    fn check_call(&self, call: &ToolCall) -> CoreResult<()> {
+        let Some(tool) = self.tools.iter().find(|t| t.name() == call.name) else {
+            return Ok(());
+        };
+        check_arguments(&tool.parameters_schema(), &call.arguments)
+            .map_err(|e| CoreError::Tool(format!("invalid arguments for {}: {e}", call.name)))
     }
 
     /// Dispatch one parsed tool call to its registered [`Tool`].

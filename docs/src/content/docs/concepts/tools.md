@@ -71,9 +71,15 @@ Templates advertise (and `parse_tool_calls` reads) a fenced JSON block:
 
 A JSON **array** invokes several tools in one turn. Parsing is lenient: a ` ```json ` fence, a tag with stray punctuation around it such as ` ```tool_call> `, or a whole-message bare JSON object carrying both `name` and `arguments`, also counts, so smaller models still trigger tools when they drift from the exact format. A call inside `<think>...</think>` is a draft and never runs, also when the block is not closed or its opening tag was part of the prompt. With no tools registered, parsing is skipped entirely and replies pass through verbatim.
 
+## Checked arguments
+
+Before anything else, the agent checks a call's arguments against the tool's `parameters_schema`. A call that misses a `required` field, or gives a field the wrong `type`, does not run. The model gets an error result that names the field, such as ``invalid arguments for read_file: missing required `path` ``, and can send the call again.
+
+The check reads only `type`, `required`, `properties` and `items`, at every depth. Anything else in a schema (`enum`, `pattern`, `anyOf`, `$ref` and so on) lets the call through, so `execute` still has to handle a value that has the right type but makes no sense. An optional field set to `null` counts as left out.
+
 ## Gating tool calls
 
-By default the agent runs each tool the moment the model calls it. Install an `ApprovalHook` to authorize calls first (for sandboxing, permission tiers, or a human "the model wants to run `delete_file`. Allow?" confirmation). The hook is consulted once per parsed call, after parsing and **before** execution:
+By default the agent runs each tool the moment the model calls it. Install an `ApprovalHook` to authorize calls first (for sandboxing, permission tiers, or a human "the model wants to run `delete_file`. Allow?" confirmation). The hook is consulted once per parsed call, after parsing and **before** execution, except for a call whose [arguments](#checked-arguments) do not fit:
 
 ```rust
 use std::sync::Arc;
