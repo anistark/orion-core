@@ -462,7 +462,10 @@ fn openai_backend_reports_model_name_and_default_is_none() {
     #[cfg(feature = "chat-backend")]
     {
         use orion_core::ChatBackend;
-        assert_eq!(ChatBackend::model_name(backend.as_ref()), Some("my-model-1"));
+        assert_eq!(
+            ChatBackend::model_name(backend.as_ref()),
+            Some("my-model-1")
+        );
         let as_chat: Backend = (backend as Arc<dyn ChatBackend>).into();
         assert_eq!(as_chat.model_name(), Some("my-model-1"));
     }

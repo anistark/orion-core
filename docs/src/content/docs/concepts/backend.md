@@ -42,6 +42,11 @@ impl LlmBackend for LlamaCppBackend {
         // Whether a model is loaded and ready for inference.
         todo!()
     }
+
+    fn model_name(&self) -> Option<&str> {
+        // Optional name of the model this backend serves. Defaults to None.
+        None
+    }
 }
 ```
 
@@ -50,6 +55,7 @@ impl LlmBackend for LlamaCppBackend {
 - **`generate`** runs inference. The `prompt` is already fully formatted (the chat template and any tool schemas have been applied). Sample tokens, calling `on_token(text, count, tokens_per_sec)` for each one so they stream upward as `MessageDelta` events. Check `abort` each token to support cancellation. Return a `GenerationResult` with the final stats.
 - **`tokenize_count`** counts tokens in a string *without* running inference. The [context pipeline](../context/) uses it to manage the token budget.
 - **`is_ready`** reports whether a model is loaded and ready.
+- **`model_name`** returns the configured model name as `Option<&str>` (defaults to `None`).
 
 ## No async required
 
@@ -87,7 +93,7 @@ let backend: Arc<dyn ChatBackend> = Arc::new(HostedApi);
 let reply = agent.send("Hello", backend).await?;
 ```
 
-`chat` is async, since the work is I/O rather than compute. `tokenize_count` and `is_ready` have defaults: a four-characters-a-token estimate (a hosted API has no cheap tokenizer, and real counts come back in the `GenerationResult`) and `true`.
+`chat` is async, since the work is I/O rather than compute. `tokenize_count`, `is_ready`, and `model_name` have defaults: a four-characters-a-token estimate (a hosted API has no cheap tokenizer, and real counts come back in the `GenerationResult`), `true`, and `None`.
 
 `agent.prompt`, `agent.resume` and `agent.send` all take either kind: an `Arc<dyn LlmBackend>` and an `Arc<dyn ChatBackend>` both convert into the `Backend` enum.
 
