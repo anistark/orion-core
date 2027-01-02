@@ -40,6 +40,7 @@ impl ChatBackend for Recorder {
             tokens_per_sec: 10.0,
             time_to_first_token_ms: 1.0,
             generation_time_ms: 1.0,
+            stop_reason: None,
         })
     }
 }

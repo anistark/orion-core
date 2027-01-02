@@ -34,6 +34,7 @@ impl LlmBackend for MockBackend {
             tokens_per_sec: 0.0,
             time_to_first_token_ms: 0.0,
             generation_time_ms: 0.0,
+            stop_reason: None,
         })
     }
 }

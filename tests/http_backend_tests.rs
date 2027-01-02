@@ -488,3 +488,71 @@ fn openai_backend_reports_model_name_and_default_is_none() {
     let unnamed: Backend = (Arc::new(Unnamed) as Arc<dyn LlmBackend>).into();
     assert_eq!(unnamed.model_name(), None);
 }
+
+#[test]
+fn http_backend_reads_finish_reason_on_both_paths() {
+    use orion_core::StopReason;
+
+    let length_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\
+                      \"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    let stop_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\
+                    \"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let none_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+
+    // Prompt path: length, stop, and missing.
+    let (url, h) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", length_sse.into());
+    let res = backend(url)
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("generate length");
+    h.join().expect("server");
+    assert_eq!(res.stop_reason, Some(StopReason::Length));
+
+    let (url, h) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", stop_sse.into());
+    let res = backend(url)
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("generate stop");
+    h.join().expect("server");
+    assert_eq!(res.stop_reason, Some(StopReason::Stop));
+
+    let (url, h) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", none_sse.into());
+    let res = backend(url)
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("generate none");
+    h.join().expect("server");
+    assert_eq!(res.stop_reason, None);
+
+    #[cfg(feature = "chat-backend")]
+    {
+        use orion_core::{ChatBackend, Message};
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let messages = [Message::user("m1", "hi")];
+        let (url, h) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", length_sse.into());
+        let res = rt
+            .block_on(backend(url).chat(
+                "sys",
+                &messages,
+                &InferenceParams::default(),
+                no_abort(),
+                Box::new(|_, _, _| {}),
+            ))
+            .expect("chat length");
+        h.join().expect("server");
+        assert_eq!(res.stop_reason, Some(StopReason::Length));
+    }
+}

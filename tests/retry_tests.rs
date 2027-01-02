@@ -44,6 +44,7 @@ impl FlakyBackend {
             tokens_per_sec: 1.0,
             time_to_first_token_ms: 1.0,
             generation_time_ms: 1.0,
+            stop_reason: None,
         })
     }
 }

@@ -109,6 +109,7 @@ GenerationResult {
     tokens_per_sec,          // throughput
     time_to_first_token_ms,  // latency to the first token
     generation_time_ms,      // total generation time
+    stop_reason,             // Option<StopReason>: Stop, Length, Other(String), or None
 }
 ```
 
