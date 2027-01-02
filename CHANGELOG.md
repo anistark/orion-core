@@ -5,6 +5,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 ## [Unreleased]
 
 ### Added
+- `ToolResult::details: serde_json::Value` (omitted when null on serialization, defaults to `null` when absent on load) so structured `ToolOutput::details` reach `ToolExecEnd` and saved conversations without being sent to the model (#25).
 - `model_name(&self) -> Option<&str>` on `LlmBackend`, `ChatBackend`, and `Backend`, defaulting to `None` and implemented by `OpenAiHttpBackend` to report its configured model (#60).
 - `Agent::set_retry_policy` and `RetryPolicy`: ask a backend that fails with `BackendUnreachable` again, after a wait that grows, as long as the reply has streamed no text. Each retry is reported as a `Warning`, and an abort ends the wait. Without a policy nothing changes (#37).
 - `Tool::can_overlap`: a tool that only reads can let its calls run at the same time as other calls of the turn. Neighbouring calls that allow it run together, up to eight at a time. The approval hook is still asked about one call at a time, and results are recorded in call order. It is off by default, and then nothing changes (#30).

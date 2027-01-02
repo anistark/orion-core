@@ -991,18 +991,19 @@ impl Agent {
         review: Review,
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> ToolResult {
-        let result = |content, is_error, pending| ToolResult {
+        let result = |content, is_error, pending, details| ToolResult {
             tool_call_id: call.id.clone(),
             tool_name: call.name.clone(),
             content,
             is_error,
             pending,
+            details,
         };
         let invalid = match review {
-            Review::Denied(reason) => return result(reason, true, false),
+            Review::Denied(reason) => return result(reason, true, false, serde_json::Value::Null),
             _ if self.abort.load(Ordering::Relaxed) => {
                 log::info!("Agent::prompt: tool '{}' skipped: run stopped", call.name);
-                return result(SKIPPED.into(), true, false);
+                return result(SKIPPED.into(), true, false, serde_json::Value::Null);
             }
             Review::Invalid(e) => Some(e),
             Review::Run => None,
@@ -1020,10 +1021,10 @@ impl Agent {
             Some(e) => Err(e),
         };
         let result = match outcome {
-            Ok(out) => result(out.content, false, out.pending),
+            Ok(out) => result(out.content, false, out.pending, out.details),
             Err(e) => {
                 log::warn!("Agent::prompt: tool '{}' failed: {e}", call.name);
-                result(e.to_string(), true, false)
+                result(e.to_string(), true, false, serde_json::Value::Null)
             }
         };
 
