@@ -1,5 +1,9 @@
+#[cfg(feature = "tools")]
+use std::future::{poll_fn, Future};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "tools")]
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "tools")]
@@ -40,6 +44,10 @@ const INTERRUPTED: &str = "The run stopped before this call finished, so it has 
 /// The result recorded for a call that had not started when the run was stopped.
 #[cfg(feature = "tools")]
 const SKIPPED: &str = "Not run: the run was stopped before this call started.";
+
+/// The most tool calls that run at the same time.
+#[cfg(feature = "tools")]
+const MAX_OVERLAPPING: usize = 8;
 
 /// How often a wait before a retry looks at the abort flag, which cannot be awaited.
 const ABORT_POLL: Duration = Duration::from_millis(50);
@@ -102,6 +110,8 @@ pub enum ApprovalDecision {
 /// This is the point at which a host can sandbox, gate, or interactively confirm
 /// tool use (e.g. "the model wants to run `delete_file` - allow?").
 /// It is not asked about a call whose arguments do not fit the tool's schema.
+/// For calls that may overlap ([`Tool::can_overlap`]), it is asked about each
+/// of them, one at a time, before the first one starts.
 ///
 /// The hook receives the parsed call (name + arguments) exactly as the tool
 /// would. It is `async` and may block for as long as it needs - including
@@ -875,6 +885,7 @@ impl Agent {
 
     /// Execute every tool call from one assistant turn, appending a tool-result
     /// message per call and emitting the matching events, then emit `TurnEnd`.
+    /// Neighbouring calls whose tools allow it run together, the others one by one.
     #[cfg(feature = "tools")]
     async fn run_tool_calls(
         &mut self,
@@ -884,98 +895,24 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> ToolRound {
         let mut tool_results: Vec<ToolResult> = Vec::new();
-        for call in tool_calls {
-            let checked = self.check_call(call);
+        let mut rest = tool_calls;
+        while !rest.is_empty() {
+            let overlapping = rest.iter().take_while(|c| self.can_overlap(c)).count();
+            let (group, later) = rest.split_at(overlapping.max(1));
+            rest = later;
 
-            // Consult the approval hook (if installed) before touching the tool.
-            // It is not asked about a call whose arguments do not fit the schema.
-            // A denial is turned into an error result the model can see and
-            // react to; it never aborts the loop. Once the run is stopped, nobody
-            // is asked any more.
-            let decision = if self.abort.load(Ordering::Relaxed) {
-                None
-            } else {
-                Some(match &self.approval_hook {
-                    Some(hook) if checked.is_ok() => hook.review(call).await,
-                    _ => ApprovalDecision::Approve,
-                })
-            };
-
-            let result = match decision {
-                Some(ApprovalDecision::Deny { reason }) => {
-                    log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
-                    tx.send(AgentEvent::ToolDenied {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        reason: reason.clone(),
-                    })
-                    .ok();
-                    ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: reason,
-                        is_error: true,
-                        pending: false,
-                    }
-                }
-                // The run can also be stopped while the hook is asked.
-                Some(ApprovalDecision::Approve) if !self.abort.load(Ordering::Relaxed) => {
-                    tx.send(AgentEvent::ToolExecStart {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        args: call.arguments.clone(),
-                    })
-                    .ok();
-
-                    let outcome = match checked {
-                        Ok(()) => self.execute_tool(call, tx).await,
-                        Err(e) => Err(e),
-                    };
-                    let (content, is_error, pending) = match outcome {
-                        Ok(out) => (out.content, false, out.pending),
-                        Err(e) => {
-                            log::warn!("Agent::prompt: tool '{}' failed: {e}", call.name);
-                            (e.to_string(), true, false)
-                        }
-                    };
-                    let result = ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content,
-                        is_error,
-                        pending,
-                    };
-
-                    tx.send(AgentEvent::ToolExecEnd {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        result: result.clone(),
-                    })
-                    .ok();
-                    result
-                }
-                _ => {
-                    log::info!("Agent::prompt: tool '{}' skipped: run stopped", call.name);
-                    ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: SKIPPED.into(),
-                        is_error: true,
-                        pending: false,
-                    }
-                }
-            };
-
-            let mut result_msg = Message::tool_result(
-                self.next_id(),
-                &call.id,
-                &call.name,
-                result.content.clone(),
-                result.is_error,
-            );
-            result_msg.tool_result = Some(result.clone());
-            self.record(result_msg, new_messages, tx);
-            tool_results.push(result);
+            for result in self.run_group(group, tx).await {
+                let mut result_msg = Message::tool_result(
+                    self.next_id(),
+                    &result.tool_call_id,
+                    &result.tool_name,
+                    result.content.clone(),
+                    result.is_error,
+                );
+                result_msg.tool_result = Some(result.clone());
+                self.record(result_msg, new_messages, tx);
+                tool_results.push(result);
+            }
         }
 
         let pending = tool_results.iter().any(|r| r.pending);
@@ -989,6 +926,114 @@ impl Agent {
             aborted: self.abort.load(Ordering::Relaxed),
             pending,
         }
+    }
+
+    /// Whether a call's [`Tool`] lets it run beside other calls.
+    #[cfg(feature = "tools")]
+    fn can_overlap(&self, call: &ToolCall) -> bool {
+        self.tools
+            .iter()
+            .any(|t| t.name() == call.name && t.can_overlap())
+    }
+
+    /// Review `calls` one by one, then run them together. Answers their results in call
+    /// order.
+    #[cfg(feature = "tools")]
+    async fn run_group(
+        &self,
+        calls: &[ToolCall],
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Vec<ToolResult> {
+        let mut runs = Vec::with_capacity(calls.len());
+        for call in calls {
+            let review = self.review_call(call, tx).await;
+            runs.push(self.run_call(call, review, tx));
+        }
+        join_in_order(runs, MAX_OVERLAPPING).await
+    }
+
+    /// Check a call and consult the approval hook (if installed) before touching the tool.
+    ///
+    /// The hook is not asked about a call whose arguments do not fit the schema. A denial
+    /// is turned into an error result the model can see and react to; it never aborts the
+    /// loop. Once the run is stopped, nobody is asked any more.
+    #[cfg(feature = "tools")]
+    async fn review_call(&self, call: &ToolCall, tx: &mpsc::UnboundedSender<AgentEvent>) -> Review {
+        if let Err(e) = self.check_call(call) {
+            return Review::Invalid(e);
+        }
+        let Some(hook) = &self.approval_hook else {
+            return Review::Run;
+        };
+        if self.abort.load(Ordering::Relaxed) {
+            return Review::Run; // `run_call` skips it
+        }
+        match hook.review(call).await {
+            ApprovalDecision::Approve => Review::Run,
+            ApprovalDecision::Deny { reason } => {
+                log::info!("Agent::prompt: tool '{}' denied: {reason}", call.name);
+                tx.send(AgentEvent::ToolDenied {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    reason: reason.clone(),
+                })
+                .ok();
+                Review::Denied(reason)
+            }
+        }
+    }
+
+    /// Run one reviewed call, unless the run was stopped before it starts.
+    #[cfg(feature = "tools")]
+    async fn run_call(
+        &self,
+        call: &ToolCall,
+        review: Review,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> ToolResult {
+        let result = |content, is_error, pending| ToolResult {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            content,
+            is_error,
+            pending,
+        };
+        let invalid = match review {
+            Review::Denied(reason) => return result(reason, true, false),
+            _ if self.abort.load(Ordering::Relaxed) => {
+                log::info!("Agent::prompt: tool '{}' skipped: run stopped", call.name);
+                return result(SKIPPED.into(), true, false);
+            }
+            Review::Invalid(e) => Some(e),
+            Review::Run => None,
+        };
+
+        tx.send(AgentEvent::ToolExecStart {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+        })
+        .ok();
+
+        let outcome = match invalid {
+            None => self.execute_tool(call, tx).await,
+            Some(e) => Err(e),
+        };
+        let result = match outcome {
+            Ok(out) => result(out.content, false, out.pending),
+            Err(e) => {
+                log::warn!("Agent::prompt: tool '{}' failed: {e}", call.name);
+                result(e.to_string(), true, false)
+            }
+        };
+
+        tx.send(AgentEvent::ToolExecEnd {
+            tool_call_id: call.id.clone(),
+            tool_name: call.name.clone(),
+            result: result.clone(),
+        })
+        .ok();
+        result
     }
 
     /// Convenience wrapper over [`prompt`](Agent::prompt) that creates the event
@@ -1427,6 +1472,42 @@ struct ToolRound {
     aborted: bool,
     /// At least one call answered with a pending output.
     pending: bool,
+}
+
+/// What came of a tool call before it ran.
+#[cfg(feature = "tools")]
+enum Review {
+    Run,
+    /// The arguments do not fit the tool's schema.
+    Invalid(CoreError),
+    /// The approval hook refused, with its reason.
+    Denied(String),
+}
+
+/// Drive `runs` together, at most `limit` at a time and started in order. Answers their
+/// outputs in the same order.
+#[cfg(feature = "tools")]
+async fn join_in_order<F: Future>(runs: Vec<F>, limit: usize) -> Vec<F::Output> {
+    let mut runs: Vec<_> = runs.into_iter().map(|run| (Box::pin(run), None)).collect();
+    poll_fn(|cx| {
+        let mut running = 0;
+        for (run, output) in runs.iter_mut().filter(|(_, output)| output.is_none()) {
+            if running == limit {
+                break;
+            }
+            match run.as_mut().poll(cx) {
+                Poll::Ready(value) => *output = Some(value),
+                Poll::Pending => running += 1,
+            }
+        }
+        if running == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    runs.into_iter().filter_map(|(_, output)| output).collect()
 }
 
 /// What a summarization pass would fold away and what it would ask for, worked out without

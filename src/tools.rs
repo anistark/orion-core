@@ -709,6 +709,16 @@ pub trait Tool: Send + Sync {
     /// result later through the agent's [`Inbox`](crate::Inbox).
     async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> CoreResult<ToolOutput>;
 
+    /// Whether calls to this tool may run at the same time as other calls of the same turn.
+    ///
+    /// Say `true` for a tool that only reads, such as a web request. Neighbouring calls whose
+    /// tools all say so then run together, up to eight at a time, and the calls around them
+    /// wait as before. They share one task, so they overlap while they await: one that
+    /// blocks the thread holds up the rest.
+    fn can_overlap(&self) -> bool {
+        false
+    }
+
     /// Return the full schema for system prompt injection.
     fn schema(&self) -> ToolSchema {
         ToolSchema {

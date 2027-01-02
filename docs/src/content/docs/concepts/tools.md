@@ -77,6 +77,18 @@ Before anything else, the agent checks a call's arguments against the tool's `pa
 
 The check reads only `type`, `required`, `properties` and `items`, at every depth. Anything else in a schema (`enum`, `pattern`, `anyOf`, `$ref` and so on) lets the call through, so `execute` still has to handle a value that has the right type but makes no sense. An optional field set to `null` counts as left out.
 
+## Overlapping calls
+
+Calls of one turn run one after another. A tool that only reads, such as a web request, can let its calls overlap:
+
+```rust
+fn can_overlap(&self) -> bool { true }
+```
+
+Neighbouring calls whose tools all say so then run together, up to eight at a time. Any other call runs alone and in its place, so a read the model asked for after a write still comes after it. The [approval hook](#gating-tool-calls) is asked about one call at a time, before any call of the group starts. Results are recorded in call order once the whole group has finished, while `ToolExecStart` and `ToolExecEnd` events arrive as calls start and end. Stopping the run skips the calls of the group that have not started.
+
+The calls share one task, so they overlap while they await. A tool that blocks the thread, such as one that uses `std::fs`, holds up the others and gains nothing.
+
 ## Gating tool calls
 
 By default the agent runs each tool the moment the model calls it. Install an `ApprovalHook` to authorize calls first (for sandboxing, permission tiers, or a human "the model wants to run `delete_file`. Allow?" confirmation). The hook is consulted once per parsed call, after parsing and **before** execution, except for a call whose [arguments](#checked-arguments) do not fit:

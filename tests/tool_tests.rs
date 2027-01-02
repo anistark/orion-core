@@ -2,7 +2,7 @@
 #![cfg(feature = "tools")]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use orion_core::{
@@ -628,5 +628,203 @@ async fn arguments_the_schema_allows_run() {
         let (result, asked) = call_with(&schema, &arguments).await;
         assert_eq!(result, "ran", "{arguments} refused by {schema}");
         assert_eq!(asked, 1);
+    }
+}
+
+/// Runs for the given number of turns of the executor and writes down when it starts and ends.
+struct TurnsTool {
+    name: &'static str,
+    overlaps: bool,
+    log: Arc<Mutex<Vec<String>>>,
+    running: AtomicUsize,
+    peak: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Tool for TurnsTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn label(&self) -> &str {
+        self.name
+    }
+    fn description(&self) -> &str {
+        "Take some turns"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({"type": "object", "properties": {"id": {"type": "integer"}}})
+    }
+    fn can_overlap(&self) -> bool {
+        self.overlaps
+    }
+    async fn execute(&self, args: serde_json::Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        let id = &args["id"];
+        let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(running, Ordering::SeqCst);
+        self.log.lock().unwrap().push(format!("+{id}"));
+        for _ in 0..args["turns"].as_u64().unwrap() {
+            tokio::task::yield_now().await;
+        }
+        if args["stop"] == true {
+            ctx.abort_flag().store(true, Ordering::SeqCst);
+        }
+        self.log.lock().unwrap().push(format!("-{id}"));
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        Ok(ToolOutput::new(format!("done {id}")))
+    }
+}
+
+/// What a turn of calls did.
+struct Turn {
+    /// `+id` when a call starts, `-id` when it ends.
+    log: Vec<String>,
+    /// The most calls of `read` that ran at once.
+    peak: usize,
+    /// The recorded results, in the order of the conversation.
+    results: Vec<String>,
+}
+
+/// Run one turn of calls to `read`, which may overlap, and `write`, which may not.
+async fn run_turn(calls: serde_json::Value, hook: Option<Arc<dyn ApprovalHook>>) -> Turn {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let tool = |name, overlaps, peak| -> Box<dyn Tool> {
+        Box::new(TurnsTool {
+            name,
+            overlaps,
+            log: log.clone(),
+            running: AtomicUsize::new(0),
+            peak,
+        })
+    };
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![
+        tool("read", true, peak.clone()),
+        tool("write", false, Arc::default()),
+    ]);
+    if let Some(hook) = hook {
+        agent.set_approval_hook(hook);
+    }
+
+    let backend = Arc::new(ScriptedBackend::new(vec![
+        &format!("```tool_call\n{calls}\n```"),
+        "Done.",
+    ]));
+    run(&mut agent, backend, "Go").await;
+
+    let results = agent
+        .messages()
+        .iter()
+        .filter_map(|m| m.tool_result.as_ref())
+        .map(|r| r.content.clone())
+        .collect();
+    let log = log.lock().unwrap().clone();
+    Turn {
+        log,
+        peak: peak.load(Ordering::SeqCst),
+        results,
+    }
+}
+
+fn turns(name: &str, id: usize, turns: usize) -> serde_json::Value {
+    json!({"name": name, "arguments": {"id": id, "turns": turns}})
+}
+
+#[tokio::test]
+async fn overlapping_calls_run_together_and_are_recorded_in_call_order() {
+    let calls = json!([
+        turns("read", 0, 30),
+        turns("read", 1, 20),
+        turns("read", 2, 10)
+    ]);
+    let turn = run_turn(calls, None).await;
+
+    assert_eq!(turn.log, ["+0", "+1", "+2", "-2", "-1", "-0"]);
+    assert_eq!(turn.results, ["done 0", "done 1", "done 2"]);
+}
+
+#[tokio::test]
+async fn no_more_than_eight_calls_overlap() {
+    let calls: Vec<_> = (0..20).map(|id| turns("read", id, 20 - id)).collect();
+    let turn = run_turn(json!(calls), None).await;
+
+    assert_eq!(turn.peak, 8);
+    let expected: Vec<_> = (0..20).map(|id| format!("done {id}")).collect();
+    assert_eq!(turn.results, expected);
+}
+
+#[tokio::test]
+async fn a_call_that_may_not_overlap_runs_alone_and_in_its_place() {
+    let calls = json!([
+        turns("read", 0, 5),
+        turns("read", 1, 5),
+        turns("write", 2, 5),
+        turns("write", 3, 5),
+        turns("read", 4, 5),
+        turns("read", 5, 5)
+    ]);
+    let turn = run_turn(calls, None).await;
+
+    assert_eq!(
+        turn.log,
+        ["+0", "+1", "-0", "-1", "+2", "-2", "+3", "-3", "+4", "+5", "-4", "-5"]
+    );
+}
+
+/// Denies the call with id 1 and counts how many reviews are open at once.
+#[derive(Default)]
+struct OneAtATimeHook {
+    asked: Mutex<Vec<u64>>,
+    open: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+#[async_trait]
+impl ApprovalHook for OneAtATimeHook {
+    async fn review(&self, call: &ToolCall) -> ApprovalDecision {
+        let id = call.arguments["id"].as_u64().unwrap();
+        self.asked.lock().unwrap().push(id);
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(open, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        self.open.fetch_sub(1, Ordering::SeqCst);
+        if id == 1 {
+            return ApprovalDecision::Deny {
+                reason: "no".into(),
+            };
+        }
+        ApprovalDecision::Approve
+    }
+}
+
+#[tokio::test]
+async fn the_hook_is_asked_about_overlapping_calls_one_at_a_time() {
+    let hook = Arc::new(OneAtATimeHook::default());
+    let calls = json!([
+        turns("read", 0, 5),
+        turns("read", 1, 5),
+        turns("read", 2, 5)
+    ]);
+    let turn = run_turn(calls, Some(hook.clone())).await;
+
+    assert_eq!(*hook.asked.lock().unwrap(), [0, 1, 2]);
+    assert_eq!(hook.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(turn.log, ["+0", "+2", "-0", "-2"]);
+    assert_eq!(turn.results, ["done 0", "no", "done 2"]);
+}
+
+#[tokio::test]
+async fn a_stop_skips_the_overlapping_calls_that_have_not_started() {
+    let mut calls: Vec<_> = (0..10).map(|id| turns("read", id, 5)).collect();
+    calls[0] = json!({"name": "read", "arguments": {"id": 0, "turns": 2, "stop": true}});
+    let turn = run_turn(json!(calls), None).await;
+
+    assert_eq!(turn.results.len(), 10);
+    for (id, result) in turn.results.iter().enumerate() {
+        if id < 8 {
+            assert_eq!(*result, format!("done {id}"));
+        } else {
+            assert!(result.starts_with("Not run"), "{result}");
+        }
     }
 }
