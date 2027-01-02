@@ -855,7 +855,7 @@ async fn tool_output_details_reach_host_and_save_without_reaching_model() {
     let mut agent = Agent::new(AgentConfig::default());
     agent.set_tools(vec![Box::new(DetailedTool)]);
     let backend = Arc::new(RecordingBackend {
-        inner: ScriptedBackend::new(vec![call("detailed"), "Done."]),
+        inner: ScriptedBackend::new(vec![&call("detailed"), "Done."]),
         prompts: std::sync::Mutex::new(Vec::new()),
     });
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -878,7 +878,10 @@ async fn tool_output_details_reach_host_and_save_without_reaching_model() {
     // Details survive conversation save and restore via serde.
     let saved = serde_json::to_string(agent.messages()).unwrap();
     let restored: Vec<orion_core::Message> = serde_json::from_str(&saved).unwrap();
-    let msg = restored.iter().find(|m| m.role == Role::ToolResult).unwrap();
+    let msg = restored
+        .iter()
+        .find(|m| m.role == Role::ToolResult)
+        .unwrap();
     assert_eq!(msg.tool_result.as_ref().unwrap().details, expected);
 
     // Null details are omitted and legacy JSON without `details` still loads.
@@ -890,5 +893,8 @@ async fn tool_output_details_reach_host_and_save_without_reaching_model() {
     });
     let parsed: orion_core::ToolResult = serde_json::from_value(legacy).unwrap();
     assert!(parsed.details.is_null());
-    assert!(serde_json::to_value(&parsed).unwrap().get("details").is_none());
+    assert!(serde_json::to_value(&parsed)
+        .unwrap()
+        .get("details")
+        .is_none());
 }
