@@ -828,3 +828,67 @@ async fn a_stop_skips_the_overlapping_calls_that_have_not_started() {
         }
     }
 }
+
+struct DetailedTool;
+
+#[async_trait]
+impl Tool for DetailedTool {
+    fn name(&self) -> &str {
+        "detailed"
+    }
+    fn label(&self) -> &str {
+        "Detailed"
+    }
+    fn description(&self) -> &str {
+        "Return structured UI details"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    async fn execute(&self, _: serde_json::Value, _: &ToolContext) -> CoreResult<ToolOutput> {
+        Ok(ToolOutput::new("summary").with_details(json!({"ui_secret": "hidden-from-model"})))
+    }
+}
+
+#[tokio::test]
+async fn tool_output_details_reach_host_and_save_without_reaching_model() {
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![Box::new(DetailedTool)]);
+    let backend = Arc::new(RecordingBackend {
+        inner: ScriptedBackend::new(vec![call("detailed"), "Done."]),
+        prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let dyn_backend: Arc<dyn LlmBackend> = backend.clone();
+    agent.prompt("run it", dyn_backend, tx).await.unwrap();
+
+    let mut seen_details = None;
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::ToolExecEnd { result, .. } = event {
+            seen_details = Some(result.details);
+        }
+    }
+    let expected = json!({"ui_secret": "hidden-from-model"});
+    assert_eq!(seen_details, Some(expected.clone()));
+
+    // Details never reach the model prompt.
+    let prompts = backend.prompts.lock().unwrap();
+    assert!(prompts.iter().all(|p| !p.contains("hidden-from-model")));
+
+    // Details survive conversation save and restore via serde.
+    let saved = serde_json::to_string(agent.messages()).unwrap();
+    let restored: Vec<orion_core::Message> = serde_json::from_str(&saved).unwrap();
+    let msg = restored.iter().find(|m| m.role == Role::ToolResult).unwrap();
+    assert_eq!(msg.tool_result.as_ref().unwrap().details, expected);
+
+    // Null details are omitted and legacy JSON without `details` still loads.
+    let legacy = json!({
+        "tool_call_id": "c1",
+        "tool_name": "old",
+        "content": "ok",
+        "is_error": false
+    });
+    let parsed: orion_core::ToolResult = serde_json::from_value(legacy).unwrap();
+    assert!(parsed.details.is_null());
+    assert!(serde_json::to_value(&parsed).unwrap().get("details").is_none());
+}

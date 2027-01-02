@@ -46,6 +46,9 @@ pub struct ToolResult {
     /// same `tool_call_id`, with this flag clear.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pending: bool,
+    /// Optional structured details for the UI (not sent to the model).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub details: serde_json::Value,
 }
 
 /// A single message in the conversation.
@@ -169,6 +172,7 @@ impl Message {
                 content,
                 is_error,
                 pending: false,
+                details: serde_json::Value::Null,
             }),
             token_count: None,
             pinned: false,
