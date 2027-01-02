@@ -87,6 +87,8 @@ fn can_overlap(&self) -> bool { true }
 
 Neighbouring calls whose tools all say so then run together, up to eight at a time. Any other call runs alone and in its place, so a read the model asked for after a write still comes after it. The [approval hook](#gating-tool-calls) is asked about one call at a time, before any call of the group starts. Results are recorded in call order once the whole group has finished, while `ToolExecStart` and `ToolExecEnd` events arrive as calls start and end. Stopping the run skips the calls of the group that have not started.
 
+If the host drops the run's future while a group is running, none of its results is recorded. The next run then marks every call of the group as interrupted, also those that had already finished.
+
 The calls share one task, so they overlap while they await. A tool that blocks the thread, such as one that uses `std::fs`, holds up the others and gains nothing.
 
 ## Gating tool calls
