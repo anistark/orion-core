@@ -276,6 +276,10 @@ impl LlmBackend for OpenAiHttpBackend {
             generation_time_ms: gen_ms,
         })
     }
+
+    fn model_name(&self) -> Option<&str> {
+        Some(&self.config.model)
+    }
 }
 
 /// Send `request` and hand over what the reply holds: an empty [`Piece`] once the response
@@ -561,5 +565,9 @@ impl ChatBackend for OpenAiHttpBackend {
             time_to_first_token_ms: ttft_ms,
             generation_time_ms: gen_ms,
         })
+    }
+
+    fn model_name(&self) -> Option<&str> {
+        Some(&self.config.model)
     }
 }

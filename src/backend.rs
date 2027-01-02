@@ -119,6 +119,13 @@ pub trait LlmBackend: Send + Sync {
     fn is_ready(&self) -> bool {
         true
     }
+
+    /// Name of the model this backend serves, if known.
+    ///
+    /// Defaults to `None` so existing backends keep compiling unchanged.
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Tokens in a string, approximated at four characters each.
@@ -210,6 +217,13 @@ pub trait ChatBackend: Send + Sync {
     fn is_ready(&self) -> bool {
         true
     }
+
+    /// Name of the model this backend serves, if known.
+    ///
+    /// Defaults to `None` so existing backends keep compiling unchanged.
+    fn model_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Whichever kind of backend a turn is being run against.
@@ -233,6 +247,15 @@ impl Backend {
             Self::Prompt(backend) => backend.is_ready(),
             #[cfg(feature = "chat-backend")]
             Self::Chat(backend) => backend.is_ready(),
+        }
+    }
+
+    /// Name of the model this backend serves, if known.
+    pub fn model_name(&self) -> Option<&str> {
+        match self {
+            Self::Prompt(backend) => backend.model_name(),
+            #[cfg(feature = "chat-backend")]
+            Self::Chat(backend) => backend.model_name(),
         }
     }
 
