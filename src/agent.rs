@@ -165,6 +165,7 @@ pub trait ApprovalHook: Send + Sync {
 ///         temperature: 0.4,
 ///         context_size: 8192,
 ///         n_threads: 6,
+///         ..Default::default()
 ///     },
 ///     context_config: ContextConfig {
 ///         max_context_tokens: 8192,
@@ -1360,6 +1361,7 @@ impl Agent {
         let abort = self.abort.clone();
         let sum_params = InferenceParams {
             max_tokens: SUMMARY_MAX_TOKENS,
+            stop: Vec::new(),
             ..self.config.inference_params.clone()
         };
 
