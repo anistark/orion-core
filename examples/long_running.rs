@@ -119,7 +119,11 @@ async fn main() -> CoreResult<()> {
     let backend: Arc<dyn LlmBackend> = Arc::new(MockBackend::default());
 
     let (tx, rx) = mpsc::unbounded_channel();
-    run_and_print(agent.prompt("Generate the report.", backend.clone(), tx), rx).await?;
+    run_and_print(
+        agent.prompt("Generate the report.", backend.clone(), tx),
+        rx,
+    )
+    .await?;
 
     // Wait for the background task to resolve the pending call in the inbox, then resume.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
