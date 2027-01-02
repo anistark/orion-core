@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use orion_core::{
-    Agent, AgentConfig, AgentEvent, CoreResult, GenerationResult, InferenceParams, LlmBackend,
-    Role, TokenCallback, Tool, ToolContext, ToolOutput,
+    Agent, AgentConfig, AgentEvent, ApprovalDecision, ApprovalHook, CoreResult, GenerationResult,
+    InferenceParams, LlmBackend, Role, TokenCallback, Tool, ToolCall, ToolContext, ToolOutput,
 };
+use serde_json::json;
 use tokio::sync::mpsc;
 
 /// A backend that returns scripted replies, advancing one entry per call.
@@ -429,5 +430,203 @@ async fn unknown_tool_error_lists_available_tools() {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(results, vec![expected]);
+    }
+}
+
+/// Answers "ran" whatever it is called with.
+struct SchemaTool(serde_json::Value);
+
+#[async_trait]
+impl Tool for SchemaTool {
+    fn name(&self) -> &str {
+        "edit"
+    }
+    fn label(&self) -> &str {
+        "Edit"
+    }
+    fn description(&self) -> &str {
+        "Edit a file"
+    }
+    fn parameters_schema(&self) -> serde_json::Value {
+        self.0.clone()
+    }
+    async fn execute(&self, _: serde_json::Value, _: &ToolContext) -> CoreResult<ToolOutput> {
+        Ok(ToolOutput::new("ran"))
+    }
+}
+
+/// Approves every call and counts how often it is asked.
+struct CountingHook(Arc<AtomicUsize>);
+
+#[async_trait]
+impl ApprovalHook for CountingHook {
+    async fn review(&self, _: &ToolCall) -> ApprovalDecision {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        ApprovalDecision::Approve
+    }
+}
+
+/// Call the tool once: the result the model sees, and how often the hook was asked.
+async fn call_with(schema: &serde_json::Value, arguments: &serde_json::Value) -> (String, usize) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut agent = Agent::new(AgentConfig::default());
+    agent.set_tools(vec![Box::new(SchemaTool(schema.clone()))]);
+    agent.set_approval_hook(Arc::new(CountingHook(asked.clone())));
+
+    let call = json!({"name": "edit", "arguments": arguments});
+    let reply = format!("```tool_call\n{call}\n```");
+    let backend = Arc::new(ScriptedBackend::new(vec![reply.as_str(), "done"]));
+    let events = run(&mut agent, backend, "go").await;
+
+    let result = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::ToolExecEnd { result, .. } => Some(result),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(result.is_error, result.content != "ran");
+    assert_eq!(agent.messages().last().unwrap().content, "done");
+    (result.content.clone(), asked.load(Ordering::SeqCst))
+}
+
+#[tokio::test]
+async fn arguments_that_do_not_fit_the_schema_are_refused() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "line": {"type": "integer"},
+            "mode": {"type": ["string", "null"]},
+            "range": {
+                "type": "object",
+                "properties": {"from": {"type": "number"}},
+                "required": ["from"]
+            },
+            "edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {"old": {"type": "string"}},
+                    "required": ["old", "new"]
+                }
+            }
+        },
+        "required": ["path"]
+    });
+
+    for (arguments, problem) in [
+        (json!({}), "missing required `path`"),
+        (json!(null), "missing required `path`"),
+        (json!({"Path": "a"}), "missing required `path`"),
+        (
+            json!("a"),
+            "the arguments must be of type object, not string",
+        ),
+        (
+            json!({"path": null}),
+            "`path` must be of type string, not null",
+        ),
+        (
+            json!({"path": ["a"]}),
+            "`path` must be of type string, not array",
+        ),
+        (
+            json!({"path": "a", "line": "5"}),
+            "`line` must be of type integer, not string",
+        ),
+        (
+            json!({"path": "a", "line": 1.5}),
+            "`line` must be of type integer, not number",
+        ),
+        (
+            json!({"path": "a", "mode": true}),
+            "`mode` must be of type string or null, not boolean",
+        ),
+        (
+            json!({"path": "a", "range": {}}),
+            "missing required `range.from`",
+        ),
+        (
+            json!({"path": "a", "edits": [{"old": "x", "new": "y"}, {}]}),
+            "missing required `edits[1].old`, `edits[1].new`",
+        ),
+        (
+            json!({"path": "a", "edits": [{"old": 1, "new": "y"}]}),
+            "`edits[0].old` must be of type string, not number",
+        ),
+    ] {
+        let (result, asked) = call_with(&schema, &arguments).await;
+        assert_eq!(
+            result,
+            format!("Tool error: invalid arguments for edit: {problem}")
+        );
+        assert_eq!(asked, 0, "the hook was asked about {arguments}");
+    }
+}
+
+#[tokio::test]
+async fn arguments_the_schema_allows_run() {
+    let typed = |property: serde_json::Value| json!({"type": "object", "properties": {"a": property}, "required": ["a"]});
+    let optional = json!({"type": "object", "properties": {"a": {"type": "string"}}});
+
+    for (schema, arguments) in [
+        // A schema that says nothing, or nothing the check can read.
+        (json!({}), json!({"a": 1})),
+        (json!({}), json!("text")),
+        (json!(true), json!({"a": 1})),
+        (json!(null), json!({"a": 1})),
+        (json!({"type": "object", "properties": {}}), json!(null)),
+        (
+            json!({"type": "file", "required": true, "properties": []}),
+            json!({"a": 1}),
+        ),
+        (typed(json!({"type": "date"})), json!({"a": 1})),
+        (
+            typed(json!({"type": [{"type": "string"}]})),
+            json!({"a": 1}),
+        ),
+        (typed(json!({"enum": ["x", 1]})), json!({"a": 1})),
+        (
+            typed(json!({"anyOf": [{"type": "string"}, {"type": "null"}]})),
+            json!({"a": null}),
+        ),
+        (
+            typed(json!({"$ref": "#/$defs/a", "type": "string"})),
+            json!({"a": 1}),
+        ),
+        // Fields that are left out, set to null or not described.
+        (optional.clone(), json!({})),
+        (optional.clone(), json!({"a": null})),
+        (optional, json!({"a": "x", "b": 1})),
+        // Every type, and the values that are easy to refuse by mistake.
+        (typed(json!({"type": "string"})), json!({"a": ""})),
+        (typed(json!({"type": "boolean"})), json!({"a": false})),
+        (typed(json!({"type": "null"})), json!({"a": null})),
+        (typed(json!({"type": "number"})), json!({"a": 2})),
+        (typed(json!({"type": "integer"})), json!({"a": -2})),
+        (typed(json!({"type": "integer"})), json!({"a": 2.0})),
+        (typed(json!({"type": "integer"})), json!({"a": u64::MAX})),
+        (
+            typed(json!({"type": "string", "nullable": true})),
+            json!({"a": null}),
+        ),
+        (
+            typed(json!({"type": "array", "items": {"type": "string"}})),
+            json!({"a": []}),
+        ),
+        // A tuple: in its first places, `items` does not say what a value must be.
+        (
+            typed(json!({"type": "array", "prefixItems": [{}], "items": {"type": "string"}})),
+            json!({"a": [1, "x"]}),
+        ),
+        (
+            typed(json!({"type": "array", "items": [{"type": "number"}]})),
+            json!({"a": [1, "x"]}),
+        ),
+    ] {
+        let (result, asked) = call_with(&schema, &arguments).await;
+        assert_eq!(result, "ran", "{arguments} refused by {schema}");
+        assert_eq!(asked, 1);
     }
 }
