@@ -79,6 +79,10 @@ required-features = ["http-backend"]
 name = "tools"
 required-features = ["tools"]
 
+[[example]]
+name = "skills"
+required-features = ["skills", "tools"]
+
 [[bench]]
 name = "context_bench"
 harness = false

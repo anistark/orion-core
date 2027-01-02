@@ -23,6 +23,14 @@ Exercise the automatic tool loop and a host approval hook. The scripted backend 
 cargo run --example tools
 ```
 
+## `skills`
+
+Discover a skill with a bundled file in a temporary directory, register the `load_skill` tool, load both the skill and its bundled file, and print the final answer. Uses a mock backend and cleans up the temporary directory automatically.
+
+```sh
+cargo run --example skills --features skills
+```
+
 ## `openai_backend`
 
 A thin demo that drives the supported [`OpenAiHttpBackend`](../../concepts/backend/#ready-made-the-openai-compatible-http-backend) against a streaming OpenAI-compatible endpoint. The same code works against:
