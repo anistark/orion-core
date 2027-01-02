@@ -23,6 +23,14 @@ Exercise the automatic tool loop and a host approval hook. The scripted backend 
 cargo run --example tools
 ```
 
+## `long_running`
+
+Demonstrate a tool that returns `ToolOutput::pending` immediately and delivers its real result later through the `Inbox` before calling `resume`. Uses a mock backend and runs without a model or network.
+
+```sh
+cargo run --example long_running
+```
+
 ## `openai_backend`
 
 A thin demo that drives the supported [`OpenAiHttpBackend`](../../concepts/backend/#ready-made-the-openai-compatible-http-backend) against a streaming OpenAI-compatible endpoint. The same code works against:

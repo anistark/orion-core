@@ -10,6 +10,7 @@ All notable changes to `orion-core` are documented here. The format is based on 
 - `Tool::can_overlap`: a tool that only reads can let its calls run at the same time as other calls of the turn. Neighbouring calls that allow it run together, up to eight at a time. The approval hook is still asked about one call at a time, and results are recorded in call order. It is off by default, and then nothing changes (#30).
 
 ### Documented
+- Add a runnable example (`examples/long_running.rs`) showing a pending tool delivering its result later through the inbox and `resume` (#62).
 - Add a runnable example that saves a conversation and resumes an unanswered user message.
 
 ### Changed
