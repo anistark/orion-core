@@ -20,6 +20,12 @@ pub struct InferenceParams {
     pub context_size: u32,
     /// Number of CPU threads to use for inference.
     pub n_threads: u32,
+    /// Optional RNG seed for reproducible sampling. Best effort: depends on the backend engine.
+    pub seed: Option<u64>,
+    /// Optional nucleus sampling threshold (`0.0 < top_p <= 1.0`).
+    pub top_p: Option<f32>,
+    /// Stop sequences that halt generation when encountered.
+    pub stop: Vec<String>,
 }
 
 impl Default for InferenceParams {
@@ -32,6 +38,9 @@ impl Default for InferenceParams {
             temperature: 0.7,
             context_size: 4096,
             n_threads: default_threads,
+            seed: None,
+            top_p: None,
+            stop: Vec::new(),
         }
     }
 }

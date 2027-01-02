@@ -488,3 +488,66 @@ fn openai_backend_reports_model_name_and_default_is_none() {
     let unnamed: Backend = (Arc::new(Unnamed) as Arc<dyn LlmBackend>).into();
     assert_eq!(unnamed.model_name(), None);
 }
+
+#[test]
+fn optional_inference_params_omitted_when_unset_and_sent_when_set() {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
+
+    // Default params omit seed, top_p, and stop.
+    let (url, handle) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", sse.into());
+    backend(url)
+        .generate(
+            "hi",
+            &InferenceParams::default(),
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        )
+        .expect("generate with default params");
+    let raw = handle.join().expect("server thread");
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+    assert!(body.get("seed").is_none());
+    assert!(body.get("top_p").is_none());
+    assert!(body.get("stop").is_none());
+
+    // Configured optional params are forwarded verbatim on the prompt path.
+    let params = InferenceParams {
+        seed: Some(42),
+        top_p: Some(0.9),
+        stop: vec!["END".into(), "###".into()],
+        ..Default::default()
+    };
+    let (url, handle) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", sse.into());
+    backend(url)
+        .generate("hi", &params, no_abort(), Box::new(|_, _, _| {}))
+        .expect("generate with optional params");
+    let raw = handle.join().expect("server thread");
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+    assert_eq!(body["seed"], 42);
+    assert!((body["top_p"].as_f64().expect("top_p") - 0.9).abs() < 1e-5);
+    assert_eq!(body["stop"], serde_json::json!(["END", "###"]));
+
+    #[cfg(feature = "chat-backend")]
+    {
+        use orion_core::{ChatBackend, Message};
+
+        let (url, handle) = spawn_server("HTTP/1.1 200 OK", "text/event-stream", sse.into());
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let messages = [Message::user("m1", "hi")];
+        rt.block_on(backend(url).chat(
+            "sys",
+            &messages,
+            &params,
+            no_abort(),
+            Box::new(|_, _, _| {}),
+        ))
+        .expect("chat with optional params");
+        let raw = handle.join().expect("server thread");
+        let body: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(body["seed"], 42);
+        assert!((body["top_p"].as_f64().expect("top_p") - 0.9).abs() < 1e-5);
+        assert_eq!(body["stop"], serde_json::json!(["END", "###"]));
+    }
+}

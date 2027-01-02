@@ -186,6 +186,18 @@ impl OpenAiHttpBackend {
     }
 }
 
+fn apply_optional_params(body: &mut serde_json::Value, params: &InferenceParams) {
+    if let Some(seed) = params.seed {
+        body["seed"] = serde_json::json!(seed);
+    }
+    if let Some(top_p) = params.top_p {
+        body["top_p"] = serde_json::json!(top_p);
+    }
+    if !params.stop.is_empty() {
+        body["stop"] = serde_json::json!(params.stop);
+    }
+}
+
 impl LlmBackend for OpenAiHttpBackend {
     fn generate(
         &self,
@@ -202,6 +214,7 @@ impl LlmBackend for OpenAiHttpBackend {
             // Ask the server to include the token usage block in the final chunk.
             "stream_options": { "include_usage": true },
         });
+        apply_optional_params(&mut body, params);
         let path = match self.config.endpoint {
             OpenAiEndpoint::Chat => {
                 // Deliver the already-formatted prompt as a single user message.
@@ -474,7 +487,7 @@ impl ChatBackend for OpenAiHttpBackend {
         abort: Arc<AtomicBool>,
         mut on_token: TokenCallback,
     ) -> CoreResult<GenerationResult> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "model": self.config.model,
             "messages": wire(system, messages),
             "max_tokens": params.max_tokens,
@@ -482,6 +495,7 @@ impl ChatBackend for OpenAiHttpBackend {
             "stream": true,
             "stream_options": { "include_usage": true },
         });
+        apply_optional_params(&mut body, params);
 
         let url = format!("{}/chat/completions", self.config.base_url);
         let mut request = self.streaming.post(&url).json(&body);
