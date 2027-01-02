@@ -160,6 +160,32 @@ async fn a_conversation_is_sent_as_turns_and_not_as_one_user_message() {
 }
 
 #[tokio::test]
+async fn accepts_sse_data_lines_without_a_space_after_the_colon() {
+    let sse = "data:{\"choices\":[{\"delta\":{\"content\":\"Atl\"}}]}\n\n\
+               data:{\"choices\":[{\"delta\":{\"content\":\"antis.\"}}]}\n\n\
+               data:{\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":2}}\n\n\
+               data:[DONE]\n\n"
+        .to_string();
+    let (url, server) = stand_in(sse);
+
+    let answer = backend(url)
+        .chat(
+            "",
+            &[Message::user("1", "Where?")],
+            &InferenceParams::default(),
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|_, _, _| {}),
+        )
+        .await
+        .expect("the turn");
+
+    assert_eq!(answer.text, "Atlantis.");
+    assert_eq!(answer.tokens_generated, 2);
+    assert_eq!(answer.prompt_tokens, 11);
+    let _ = server.join().unwrap();
+}
+
+#[tokio::test]
 async fn the_pieces_are_handed_over_as_they_arrive() {
     let (url, server) = stand_in(streamed("Atl", "antis."));
     let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

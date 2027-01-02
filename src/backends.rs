@@ -315,9 +315,7 @@ fn read_reply(
         // The same envelope the async path reads, so the two cannot drift on what a
         // usage block or a `[DONE]` means. Any other line, such as a comment, is handed over
         // empty: that is how this thread finds out that nobody is listening.
-        let piece = line
-            .strip_prefix("data: ")
-            .map_or_else(Piece::default, |data| read_event(data, endpoint));
+        let piece = sse_data(&line).map_or_else(Piece::default, |data| read_event(data, endpoint));
         let done = piece.done;
         if events.send(Ok(piece)).is_err() || done {
             return Ok(());
@@ -377,6 +375,13 @@ struct Piece {
     completion_tokens: Option<u32>,
     /// The `[DONE]` sentinel, after which nothing else is coming.
     done: bool,
+}
+
+/// Read a Server-Sent Events `data:` payload, accepting a line with or without a
+/// space after the colon.
+fn sse_data(line: &str) -> Option<&str> {
+    let value = line.strip_prefix("data:")?;
+    Some(value.strip_prefix(' ').unwrap_or(value))
 }
 
 /// Read one `data:` payload. A payload that will not parse is skipped rather than fatal:
@@ -519,10 +524,8 @@ impl ChatBackend for OpenAiHttpBackend {
                     continue;
                 }
                 let line = String::from_utf8_lossy(&pending);
-                let piece = line
-                    .trim_end()
-                    .strip_prefix("data: ")
-                    .map(|data| read_event(data, OpenAiEndpoint::Chat));
+                let piece =
+                    sse_data(line.trim_end()).map(|data| read_event(data, OpenAiEndpoint::Chat));
                 pending.clear();
                 let Some(piece) = piece else {
                     continue;
